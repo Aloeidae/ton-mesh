@@ -4,7 +4,7 @@ Peer-to-peer encrypted overlay network built on TON.
 
 Node identity, discovery, naming, and access control run on TON (ADNL, Kademlia DHT, `.ton` DNS, and a Tolk smart contract) instead of a central coordination server.
 
-[Features](#features) â€¢ [Quick Start](#quick-start) â€¢ [Configuration](#configuration) â€¢ [Smart Contract](#meshacl-contract) â€¢ [Architecture](docs/ARCHITECTURE.md) â€¢ [Protocol](docs/PROTOCOL.md) â€¢ [Roadmap](#roadmap)
+[Overview](#overview) | [Quick Start](#quick-start) | [Configuration](#configuration) | [MeshACL Contract](#meshacl-contract) | [Architecture](docs/ARCHITECTURE.md) | [Protocol](docs/PROTOCOL.md) | [Roadmap](#roadmap)
 
 ---
 
@@ -178,22 +178,22 @@ Modes:
 
 ```text
 ton-mesh/
-â”œâ”€â”€ cmd/ton-mesh/        # CLI entrypoint (keygen, init, up, status, peers, ping, relay, bootstrap)
-â”œâ”€â”€ contracts/           # Tolk MeshACL smart contract, TS wrappers, deploy script, @ton/sandbox tests
-â”œâ”€â”€ docs/                # Architecture overview and wire/ABI specification
-â”œâ”€â”€ pkg/
-â”‚   â”œâ”€â”€ acl/             # TONContractACL, StaticACL, CompositeACL
-â”‚   â”œâ”€â”€ config/          # YAML schema, defaults, validation
-â”‚   â”œâ”€â”€ daemon/          # Node orchestrator and local HTTP control API
-â”‚   â”œâ”€â”€ discovery/       # TON DHT, HTTP/UDP bootstrap, in-memory discovery
-â”‚   â”œâ”€â”€ dns/             # TEP-81 .ton resolver and pure-Go UDP DNS responder
-â”‚   â”œâ”€â”€ identity/        # Ed25519 keys, ADNL ID, 10.69.0.0/16 derivation, signed records
-â”‚   â”œâ”€â”€ proxy/           # SOCKS5 proxy and TCP service forwarder
-â”‚   â”œâ”€â”€ relay/           # Zero-knowledge TCP relay server and client
-â”‚   â”œâ”€â”€ transport/       # Mutual X25519/Ed25519 handshake, ChaCha20-Poly1305 AEAD, yamux Node
-â”‚   â”œâ”€â”€ tun/             # Virtual TUN interface and anti-spoofing IPv4 router
-â”‚   â””â”€â”€ types/           # Shared types and provider interfaces
-â””â”€â”€ tests/integration/   # Multi-node direct, ACL revocation, and NAT-relayed E2E tests
+├── cmd/ton-mesh/       # CLI (keygen, init, up, status, peers, ping, relay, bootstrap)
+├── contracts/          # Tolk MeshACL contract, TS wrappers, deploy script, sandbox tests
+├── docs/               # Architecture overview and wire/ABI specification
+├── pkg/
+│   ├── acl/            # TONContractACL, StaticACL, CompositeACL
+│   ├── config/         # YAML schema, defaults, validation
+│   ├── daemon/         # Node orchestrator and local HTTP control API
+│   ├── discovery/      # TON DHT, HTTP/UDP bootstrap, in-memory discovery
+│   ├── dns/            # TEP-81 .ton resolver and UDP DNS responder
+│   ├── identity/       # Ed25519 keys, ADNL ID, 10.69.0.0/16 IP, signed records
+│   ├── proxy/          # SOCKS5 proxy and TCP service forwarder
+│   ├── relay/          # Zero-knowledge TCP relay server and client
+│   ├── transport/      # X25519/Ed25519 handshake, ChaCha20-Poly1305 AEAD, yamux
+│   ├── tun/            # Virtual TUN interface and anti-spoofing IPv4 router
+│   └── types/          # Shared types and provider interfaces
+└── tests/integration/  # Multi-node direct, ACL revocation, and NAT-relayed E2E tests
 ```
 
 ---
