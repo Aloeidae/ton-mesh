@@ -6,6 +6,14 @@ Node identity, discovery, naming, and access control run on TON (ADNL, Kademlia 
 
 [Overview](#overview) | [Quick Start](#quick-start) | [Configuration](#configuration) | [MeshACL Contract](#meshacl-contract) | [Architecture](docs/ARCHITECTURE.md) | [Protocol](docs/PROTOCOL.md) | [Roadmap](#roadmap)
 
+<p align="center">
+  <a href="https://github.com/Aloeidae/ton-mesh/raw/main/assets/ton-mesh-explainer.mp4">
+    <img src="assets/ton-mesh-explainer.gif" alt="ton-mesh explainer animation" width="800" />
+  </a>
+  <br />
+  <sub>Click the animation to watch or download the <a href="https://github.com/Aloeidae/ton-mesh/raw/main/assets/ton-mesh-explainer.mp4">full 1080p MP4 with audio</a>.</sub>
+</p>
+
 ---
 
 ## Overview
