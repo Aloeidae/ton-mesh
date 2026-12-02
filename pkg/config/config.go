@@ -1,0 +1,322 @@
+package config
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/Aloeidae/ton-mesh/pkg/acl"
+	"github.com/Aloeidae/ton-mesh/pkg/types"
+	"gopkg.in/yaml.v3"
+)
+
+const (
+	DefaultKeyFile                 = "./ton-mesh.key"
+	DefaultListenAddr              = "0.0.0.0:19443"
+	DefaultControlAddr             = "127.0.0.1:19444"
+	DefaultBootstrapURL            = "http://127.0.0.1:19446"
+	DefaultCacheTTLSeconds         = 30
+	DefaultAnnounceIntervalSeconds = 30
+	DefaultAnnouncementTTLSeconds  = 300
+)
+
+const (
+	ACLModeStatic      = "static"
+	ACLModeTONContract = "ton-contract"
+	ACLModeComposite   = "composite"
+	ACLModeOpen        = "open"
+)
+
+const (
+	DiscoveryModeBootstrap = "bootstrap"
+	DiscoveryModeTONDHT    = "ton-dht"
+	DiscoveryModeMemory    = "memory"
+)
+
+type StaticPeerConfig struct {
+	ADNLID string `yaml:"adnl_id" json:"adnl_id"`
+	Name   string `yaml:"name,omitempty" json:"name,omitempty"`
+	MeshIP string `yaml:"mesh_ip,omitempty" json:"mesh_ip,omitempty"`
+	Roles  uint32 `yaml:"roles,omitempty" json:"roles,omitempty"`
+}
+
+type ACLConfig struct {
+	Mode            string             `yaml:"mode" json:"mode"`
+	ContractAddress string             `yaml:"contract_address,omitempty" json:"contract_address,omitempty"`
+	TONNetwork      string             `yaml:"ton_network,omitempty" json:"ton_network,omitempty"`
+	CacheTTLSeconds int                `yaml:"cache_ttl_seconds,omitempty" json:"cache_ttl_seconds,omitempty"`
+	AllowedPeers    []StaticPeerConfig `yaml:"allowed_peers,omitempty" json:"allowed_peers,omitempty"`
+}
+
+type DiscoveryConfig struct {
+	Mode                    string `yaml:"mode" json:"mode"`
+	BootstrapURL            string `yaml:"bootstrap_url,omitempty" json:"bootstrap_url,omitempty"`
+	AnnounceIntervalSeconds int    `yaml:"announce_interval_seconds,omitempty" json:"announce_interval_seconds,omitempty"`
+	TTLSeconds              int    `yaml:"ttl_seconds,omitempty" json:"ttl_seconds,omitempty"`
+}
+
+type Config struct {
+	MeshName            string                 `yaml:"mesh_name" json:"mesh_name"`
+	MeshID              string                 `yaml:"mesh_id,omitempty" json:"mesh_id,omitempty"`
+	NodeName            string                 `yaml:"node_name" json:"node_name"`
+	KeyFile             string                 `yaml:"key_file" json:"key_file"`
+	ListenAddr          string                 `yaml:"listen_addr" json:"listen_addr"`
+	AdvertiseEndpoints  []string               `yaml:"advertise_endpoints,omitempty" json:"advertise_endpoints,omitempty"`
+	ControlAddr         string                 `yaml:"control_addr" json:"control_addr"`
+	SOCKS5Addr          string                 `yaml:"socks5_addr,omitempty" json:"socks5_addr,omitempty"`
+	DNSAddr             string                 `yaml:"dns_addr,omitempty" json:"dns_addr,omitempty"`
+	DNSUpstream         string                 `yaml:"dns_upstream,omitempty" json:"dns_upstream,omitempty"`
+	ACL                 ACLConfig              `yaml:"acl" json:"acl"`
+	Discovery           DiscoveryConfig        `yaml:"discovery" json:"discovery"`
+	Relays              []string               `yaml:"relays,omitempty" json:"relays,omitempty"`
+	Forwards            []types.ServiceForward `yaml:"forwards,omitempty" json:"forwards,omitempty"`
+	AllowedLocalTargets []string               `yaml:"allowed_local_targets,omitempty" json:"allowed_local_targets,omitempty"`
+}
+
+func DefaultConfig(nodeName, meshName string) *Config {
+	meshName = strings.TrimSpace(meshName)
+	if meshName == "" {
+		meshName = "myteam.ton"
+	}
+	nodeName = strings.TrimSpace(nodeName)
+	if nodeName == "" {
+		nodeName = "node-1." + meshName
+	}
+
+	return &Config{
+		MeshName:    meshName,
+		NodeName:    nodeName,
+		KeyFile:     DefaultKeyFile,
+		ListenAddr:  DefaultListenAddr,
+		ControlAddr: DefaultControlAddr,
+		SOCKS5Addr:  "127.0.0.1:1080",
+		DNSAddr:     "127.0.0.1:15353",
+		ACL: ACLConfig{
+			Mode:            ACLModeStatic,
+			TONNetwork:      "testnet",
+			CacheTTLSeconds: DefaultCacheTTLSeconds,
+			AllowedPeers:    []StaticPeerConfig{},
+		},
+		Discovery: DiscoveryConfig{
+			Mode:                    DiscoveryModeBootstrap,
+			BootstrapURL:            DefaultBootstrapURL,
+			AnnounceIntervalSeconds: DefaultAnnounceIntervalSeconds,
+			TTLSeconds:              DefaultAnnouncementTTLSeconds,
+		},
+		AllowedLocalTargets: []string{"127.0.0.1:", "localhost:"},
+	}
+}
+
+func Load(path string) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read config %q: %w", path, err)
+	}
+
+	// Pre-populate so explicit empty listen_addr (relay-only) isn't overwritten.
+	cfg := &Config{
+		KeyFile:     DefaultKeyFile,
+		ListenAddr:  DefaultListenAddr,
+		ControlAddr: DefaultControlAddr,
+		ACL: ACLConfig{
+			Mode:            ACLModeStatic,
+			CacheTTLSeconds: DefaultCacheTTLSeconds,
+		},
+		Discovery: DiscoveryConfig{
+			Mode:                    DiscoveryModeBootstrap,
+			AnnounceIntervalSeconds: DefaultAnnounceIntervalSeconds,
+			TTLSeconds:              DefaultAnnouncementTTLSeconds,
+		},
+	}
+
+	if err := yaml.Unmarshal(data, cfg); err != nil {
+		return nil, fmt.Errorf("parse config %q: %w", path, err)
+	}
+
+	cfg.applyDefaults()
+	if err := cfg.Validate(); err != nil {
+		return nil, fmt.Errorf("invalid config %q: %w", path, err)
+	}
+	return cfg, nil
+}
+
+func Save(path string, cfg *Config) error {
+	if cfg == nil {
+		return errors.New("config: nil config")
+	}
+	if err := cfg.Validate(); err != nil {
+		return fmt.Errorf("config: %w", err)
+	}
+
+	dir := filepath.Dir(path)
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return fmt.Errorf("create config directory %q: %w", dir, err)
+		}
+	}
+
+	data, err := yaml.Marshal(cfg)
+	if err != nil {
+		return fmt.Errorf("marshal config: %w", err)
+	}
+
+	tmpPath := path + ".tmp"
+	if err := os.WriteFile(tmpPath, data, 0o600); err != nil {
+		return fmt.Errorf("write temporary config %q: %w", tmpPath, err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("commit config %q: %w", path, err)
+	}
+	return nil
+}
+
+func (c *Config) ResolveMeshID() ([32]byte, error) {
+	var out [32]byte
+	if c == nil {
+		return out, errors.New("nil config")
+	}
+	if raw := strings.TrimSpace(c.MeshID); raw != "" {
+		clean := strings.TrimPrefix(strings.ToLower(raw), "0x")
+		b, err := hex.DecodeString(clean)
+		if err != nil {
+			return out, fmt.Errorf("invalid mesh_id hex %q: %w", c.MeshID, err)
+		}
+		if len(b) != 32 {
+			return out, fmt.Errorf("invalid mesh_id length: got %d bytes, want 32", len(b))
+		}
+		copy(out[:], b)
+		return out, nil
+	}
+
+	name := strings.TrimSpace(c.MeshName)
+	if name == "" {
+		return out, errors.New("either mesh_name or mesh_id must be specified")
+	}
+	return sha256.Sum256([]byte(name)), nil
+}
+
+func (c *Config) Validate() error {
+	if c == nil {
+		return errors.New("nil config")
+	}
+	if _, err := c.ResolveMeshID(); err != nil {
+		return err
+	}
+
+	aclMode := strings.ToLower(strings.TrimSpace(c.ACL.Mode))
+	switch aclMode {
+	case "", ACLModeStatic, ACLModeOpen:
+	case ACLModeTONContract, ACLModeComposite:
+		if strings.TrimSpace(c.ACL.ContractAddress) == "" {
+			return fmt.Errorf("acl.contract_address is required for acl.mode %q", aclMode)
+		}
+	default:
+		return fmt.Errorf("unsupported acl.mode %q (want static, ton-contract, composite, or open)", c.ACL.Mode)
+	}
+
+	for i, peer := range c.ACL.AllowedPeers {
+		if _, err := types.ParseADNLID(peer.ADNLID); err != nil {
+			return fmt.Errorf("acl.allowed_peers[%d].adnl_id: %w", i, err)
+		}
+		if ipStr := strings.TrimSpace(peer.MeshIP); ipStr != "" {
+			if _, err := netip.ParseAddr(ipStr); err != nil {
+				return fmt.Errorf("acl.allowed_peers[%d].mesh_ip %q: %w", i, peer.MeshIP, err)
+			}
+		}
+	}
+
+	discMode := strings.ToLower(strings.TrimSpace(c.Discovery.Mode))
+	switch discMode {
+	case "", DiscoveryModeMemory, DiscoveryModeTONDHT:
+	case DiscoveryModeBootstrap:
+		if strings.TrimSpace(c.Discovery.BootstrapURL) == "" {
+			return errors.New("discovery.bootstrap_url is required for discovery.mode \"bootstrap\"")
+		}
+	default:
+		return fmt.Errorf("unsupported discovery.mode %q (want bootstrap, ton-dht, or memory)", c.Discovery.Mode)
+	}
+
+	for i, fwd := range c.Forwards {
+		if strings.TrimSpace(fwd.ListenAddr) == "" {
+			return fmt.Errorf("forwards[%d].listen_addr must not be empty", i)
+		}
+		if strings.TrimSpace(fwd.TargetPeer) == "" {
+			return fmt.Errorf("forwards[%d].target_peer must not be empty", i)
+		}
+		if strings.TrimSpace(fwd.TargetAddr) == "" {
+			return fmt.Errorf("forwards[%d].target_addr must not be empty", i)
+		}
+	}
+
+	return nil
+}
+
+func ResolveTONGlobalConfig(tonNetwork string) (target string, isFile bool) {
+	v := strings.TrimSpace(tonNetwork)
+	switch strings.ToLower(v) {
+	case "", "mainnet":
+		return acl.MainnetGlobalConfigURL, false
+	case "testnet":
+		return acl.TestnetGlobalConfigURL, false
+	}
+	lower := strings.ToLower(v)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		return v, false
+	}
+	return v, true
+}
+
+func (c *Config) ToPeerInfos() ([]*types.PeerInfo, error) {
+	if c == nil || len(c.ACL.AllowedPeers) == 0 {
+		return nil, nil
+	}
+	out := make([]*types.PeerInfo, 0, len(c.ACL.AllowedPeers))
+	for i, sp := range c.ACL.AllowedPeers {
+		id, err := types.ParseADNLID(sp.ADNLID)
+		if err != nil {
+			return nil, fmt.Errorf("acl.allowed_peers[%d]: %w", i, err)
+		}
+		var ip netip.Addr
+		if ipStr := strings.TrimSpace(sp.MeshIP); ipStr != "" {
+			ip, err = netip.ParseAddr(ipStr)
+			if err != nil {
+				return nil, fmt.Errorf("acl.allowed_peers[%d].mesh_ip: %w", i, err)
+			}
+		}
+		roles := sp.Roles
+		if roles == 0 {
+			roles = types.RoleMember
+		}
+		out = append(out, &types.PeerInfo{
+			ADNLID: id,
+			Name:   strings.TrimSpace(sp.Name),
+			MeshIP: ip,
+			Roles:  roles,
+		})
+	}
+	return out, nil
+}
+
+func (c *Config) applyDefaults() {
+	if strings.TrimSpace(c.ACL.Mode) == "" {
+		c.ACL.Mode = ACLModeStatic
+	}
+	if c.ACL.CacheTTLSeconds <= 0 {
+		c.ACL.CacheTTLSeconds = DefaultCacheTTLSeconds
+	}
+	if strings.TrimSpace(c.Discovery.Mode) == "" {
+		c.Discovery.Mode = DiscoveryModeBootstrap
+	}
+	if c.Discovery.AnnounceIntervalSeconds <= 0 {
+		c.Discovery.AnnounceIntervalSeconds = DefaultAnnounceIntervalSeconds
+	}
+	if c.Discovery.TTLSeconds <= 0 {
+		c.Discovery.TTLSeconds = DefaultAnnouncementTTLSeconds
+	}
+}

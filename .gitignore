@@ -1,0 +1,31 @@
+# Binaries & build outputs
+bin/
+dist/
+*.exe
+*.dll
+*.so
+*.dylib
+/ton-mesh
+/ton-mesh-relay
+
+# Go test / coverage
+*.test
+*.out
+coverage.html
+
+# Node / Contracts
+contracts/node_modules/
+contracts/build/
+contracts/dist/
+
+# Local keys & runtime state
+*.key
+*.pem
+.ton-mesh/
+ton-mesh.local.yaml
+
+# IDE / OS
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
