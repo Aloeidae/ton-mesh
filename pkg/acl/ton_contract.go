@@ -283,9 +283,26 @@ func (a *TONContractACL) evaluateAtBlock(ctx context.Context, block *ton.BlockID
 	}
 
 	if !found {
+		allowedOnChain, err := a.isAuthorizedAtBlock(ctx, block, id, now)
+		if err != nil {
+			return &types.ACLDecision{
+				Allowed:   false,
+				Reason:    fmt.Sprintf("is_authorized failed: %v", err),
+				CheckedAt: now,
+			}, err
+		}
+		if !allowedOnChain {
+			dec := &types.ACLDecision{
+				Allowed:   false,
+				Reason:    "peer not registered on-chain",
+				CheckedAt: now,
+			}
+			a.putCached(id, dec, now)
+			return cloneDecision(dec), nil
+		}
 		dec := &types.ACLDecision{
-			Allowed:   false,
-			Reason:    "peer not registered on-chain",
+			Allowed:   true,
+			Reason:    "authorized by on-chain open/nft mode",
 			CheckedAt: now,
 		}
 		a.putCached(id, dec, now)

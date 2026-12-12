@@ -207,6 +207,7 @@ func ClientHandshake(
 	if err != nil {
 		return nil, err
 	}
+	defer clear(ephPriv[:])
 	var nonce [32]byte
 	if _, err := io.ReadFull(rand.Reader, nonce[:]); err != nil {
 		return nil, err
@@ -279,6 +280,7 @@ func ClientHandshake(
 		writeReject(conn, "invalid ephemeral key")
 		return nil, fmt.Errorf("transport: x25519 key agreement: %w", err)
 	}
+	defer clear(sharedSecret)
 
 	initSig := ed25519.Sign(priv, initTranscriptDigest(initBytes, respBytes, respSig))
 	fin := make([]byte, 1+ed25519.SignatureSize)
@@ -359,6 +361,7 @@ func ServerHandshake(
 	if err != nil {
 		return nil, err
 	}
+	defer clear(ephPriv[:])
 	var nonce [32]byte
 	if _, err := io.ReadFull(rand.Reader, nonce[:]); err != nil {
 		return nil, err
@@ -369,6 +372,7 @@ func ServerHandshake(
 		writeReject(conn, "invalid ephemeral key")
 		return nil, fmt.Errorf("transport: x25519 key agreement: %w", err)
 	}
+	defer clear(sharedSecret)
 
 	pub := priv.Public().(ed25519.PublicKey)
 	respMsg := helloMsg{

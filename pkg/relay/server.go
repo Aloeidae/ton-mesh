@@ -17,8 +17,10 @@ import (
 )
 
 const (
-	defaultAcceptTimeout    = 15 * time.Second
-	defaultHandshakeTimeout = 10 * time.Second
+	defaultAcceptTimeout     = 15 * time.Second
+	defaultHandshakeTimeout  = 10 * time.Second
+	defaultMaxPendingPerPeer = 32
+	defaultMaxTotalPending   = 1024
 )
 
 type RelayStats struct {
@@ -55,9 +57,12 @@ type pendingSession struct {
 
 // Server splices TCP streams between registered peers without inspecting payloads.
 type Server struct {
-	listenAddr string
+	listenAddr        string
+	maxPendingPerPeer int
+	maxTotalPending   int
 
 	mu       sync.Mutex
+	acl      types.ACLProvider
 	ln       net.Listener
 	started  bool
 	closed   bool
@@ -74,11 +79,41 @@ type Server struct {
 
 func NewServer(listenAddr string) *Server {
 	return &Server{
-		listenAddr: listenAddr,
-		peers:      make(map[types.ADNLID]*registeredPeer),
-		pending:    make(map[uint64]*pendingSession),
-		active:     make(map[net.Conn]struct{}),
+		listenAddr:        listenAddr,
+		maxPendingPerPeer: defaultMaxPendingPerPeer,
+		maxTotalPending:   defaultMaxTotalPending,
+		peers:             make(map[types.ADNLID]*registeredPeer),
+		pending:           make(map[uint64]*pendingSession),
+		active:            make(map[net.Conn]struct{}),
 	}
+}
+
+func (s *Server) SetACL(acl types.ACLProvider) {
+	s.mu.Lock()
+	s.acl = acl
+	s.mu.Unlock()
+}
+
+func (s *Server) SetPendingLimits(perPeer, total int) {
+	s.mu.Lock()
+	if perPeer > 0 {
+		s.maxPendingPerPeer = perPeer
+	}
+	if total > 0 {
+		s.maxTotalPending = total
+	}
+	s.mu.Unlock()
+}
+
+func (s *Server) checkACL(ctx context.Context, id types.ADNLID) bool {
+	s.mu.Lock()
+	acl := s.acl
+	s.mu.Unlock()
+	if acl == nil {
+		return true
+	}
+	dec, err := acl.IsAuthorized(ctx, id)
+	return err == nil && dec != nil && dec.Allowed
 }
 
 func (s *Server) Start(ctx context.Context) error {
@@ -260,6 +295,11 @@ func (s *Server) handleRegister(ctx context.Context, conn net.Conn) {
 		_ = conn.Close()
 		return
 	}
+	if !s.checkACL(ctx, adnlID) {
+		_ = writeErrorMsg(conn, "peer not authorized by relay ACL")
+		_ = conn.Close()
+		return
+	}
 
 	peer := &registeredPeer{
 		id:   adnlID,
@@ -327,6 +367,12 @@ func (s *Server) handleConnect(ctx context.Context, conn net.Conn) {
 	copy(targetID[:], body[0:32])
 	copy(sourceID[:], body[32:64])
 
+	if !s.checkACL(ctx, sourceID) {
+		_ = writeErrorMsg(conn, "source peer not authorized by relay ACL")
+		_ = conn.Close()
+		return
+	}
+
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -337,6 +383,24 @@ func (s *Server) handleConnect(ctx context.Context, conn net.Conn) {
 	if !ok {
 		s.mu.Unlock()
 		_ = writeErrorMsg(conn, ErrPeerNotFound.Error())
+		_ = conn.Close()
+		return
+	}
+	if len(s.pending) >= s.maxTotalPending {
+		s.mu.Unlock()
+		_ = writeErrorMsg(conn, "relay pending session capacity reached")
+		_ = conn.Close()
+		return
+	}
+	peerPending := 0
+	for _, p := range s.pending {
+		if p.targetID == targetID {
+			peerPending++
+		}
+	}
+	if peerPending >= s.maxPendingPerPeer {
+		s.mu.Unlock()
+		_ = writeErrorMsg(conn, "target peer pending session limit reached")
 		_ = conn.Close()
 		return
 	}

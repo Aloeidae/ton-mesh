@@ -208,3 +208,31 @@ func TestRelayDialUnregisteredPeerFails(t *testing.T) {
 		t.Fatal("expected DialPeer to unregistered target to fail")
 	}
 }
+
+type denyAllACL struct{}
+
+func (denyAllACL) IsAuthorized(_ context.Context, _ types.ADNLID) (*types.ACLDecision, error) {
+	return &types.ACLDecision{Allowed: false, Reason: "denied"}, nil
+}
+func (denyAllACL) ListPeers(_ context.Context) ([]*types.PeerInfo, error) { return nil, nil }
+func (denyAllACL) Sync(_ context.Context) error                           { return nil }
+
+func TestRelayServerACLGate(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	srv := NewServer("127.0.0.1:0")
+	srv.SetACL(denyAllACL{})
+	if err := srv.Start(ctx); err != nil {
+		t.Fatalf("start relay: %v", err)
+	}
+	defer srv.Close()
+
+	privA, idA := genTestIdentity(t)
+	clientA := NewClient(srv.Addr(), privA, idA)
+	defer clientA.Close()
+
+	if err := clientA.Register(ctx); err == nil {
+		t.Fatal("expected relay ACL to reject unauthorized registration")
+	}
+}

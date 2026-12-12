@@ -2,10 +2,13 @@ package daemon
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -31,9 +34,10 @@ func (d *Daemon) startControlAPI(ctx context.Context, listenAddr string) error {
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", d.handleHealthz)
-	mux.HandleFunc("/v1/status", d.handleStatus)
-	mux.HandleFunc("/v1/peers", d.handlePeers)
-	mux.HandleFunc("/v1/ping", d.handlePing)
+	mux.HandleFunc("/metrics", d.withControlAuth(d.handleMetrics))
+	mux.HandleFunc("/v1/status", d.withControlAuth(d.handleStatus))
+	mux.HandleFunc("/v1/peers", d.withControlAuth(d.handlePeers))
+	mux.HandleFunc("/v1/ping", d.withControlAuth(d.handlePing))
 
 	srv := &http.Server{
 		Handler:           mux,
@@ -132,6 +136,60 @@ func (d *Daemon) handlePing(w http.ResponseWriter, r *http.Request) {
 		ADNLID: targetID.Hex(),
 		RTTMs:  float64(rtt.Microseconds()) / 1000.0,
 	})
+}
+
+func (d *Daemon) withControlAuth(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		token := strings.TrimSpace(os.Getenv("TON_MESH_CONTROL_TOKEN"))
+		if token == "" {
+			next(w, r)
+			return
+		}
+		got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
+			writeAPIError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (d *Daemon) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeAPIError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	st := d.Status()
+	peers := d.Peers()
+
+	var b strings.Builder
+	b.WriteString("# HELP ton_mesh_connected_peers Currently connected mesh peers.\n")
+	b.WriteString("# TYPE ton_mesh_connected_peers gauge\n")
+	fmt.Fprintf(&b, "ton_mesh_connected_peers %d\n", st.ConnectedPeers)
+	b.WriteString("# HELP ton_mesh_known_peers Known discovered mesh peers.\n")
+	b.WriteString("# TYPE ton_mesh_known_peers gauge\n")
+	fmt.Fprintf(&b, "ton_mesh_known_peers %d\n", st.KnownPeers)
+	b.WriteString("# HELP ton_mesh_uptime_seconds Daemon uptime in seconds.\n")
+	b.WriteString("# TYPE ton_mesh_uptime_seconds gauge\n")
+	fmt.Fprintf(&b, "ton_mesh_uptime_seconds %.3f\n", st.UptimeSeconds)
+	b.WriteString("# HELP ton_mesh_peer_bytes_tx Total plaintext bytes sent to peer.\n")
+	b.WriteString("# TYPE ton_mesh_peer_bytes_tx counter\n")
+	b.WriteString("# HELP ton_mesh_peer_bytes_rx Total plaintext bytes received from peer.\n")
+	b.WriteString("# TYPE ton_mesh_peer_bytes_rx counter\n")
+	b.WriteString("# HELP ton_mesh_peer_rtt_ms Last measured peer RTT in milliseconds.\n")
+	b.WriteString("# TYPE ton_mesh_peer_rtt_ms gauge\n")
+	for _, p := range peers {
+		if !p.Connected {
+			continue
+		}
+		fmt.Fprintf(&b, "ton_mesh_peer_bytes_tx{adnl_id=%q,name=%q} %d\n", p.ADNLID, p.Name, p.BytesTx)
+		fmt.Fprintf(&b, "ton_mesh_peer_bytes_rx{adnl_id=%q,name=%q} %d\n", p.ADNLID, p.Name, p.BytesRx)
+		fmt.Fprintf(&b, "ton_mesh_peer_rtt_ms{adnl_id=%q,name=%q} %.3f\n", p.ADNLID, p.Name, p.RTTMs)
+	}
+
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write([]byte(b.String()))
 }
 
 func writeAPIJSON(w http.ResponseWriter, status int, v any) {

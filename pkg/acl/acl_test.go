@@ -35,6 +35,7 @@ type mockTONClient struct {
 	isAuthCalls  int
 	mcCalls      int
 	malformed    bool
+	openMode     bool
 }
 
 func newMockTONClient() *mockTONClient {
@@ -107,7 +108,13 @@ func (m *mockTONClient) RunGetMethod(ctx context.Context, blockInfo *ton.BlockID
 		key := params[0].(*big.Int).String()
 		nowUnix := params[1].(*big.Int).Int64()
 		p, ok := m.peers[key]
-		if !ok || p.revoked || p.denyOverride || (p.expiresAt > 0 && nowUnix > p.expiresAt) {
+		if !ok {
+			if m.openMode {
+				return ton.NewExecutionResult([]any{big.NewInt(-1)}), nil
+			}
+			return ton.NewExecutionResult([]any{big.NewInt(0)}), nil
+		}
+		if p.revoked || p.denyOverride || (p.expiresAt > 0 && nowUnix > p.expiresAt) {
 			return ton.NewExecutionResult([]any{big.NewInt(0)}), nil
 		}
 		return ton.NewExecutionResult([]any{big.NewInt(-1)}), nil
@@ -376,5 +383,25 @@ func TestCompositeACL(t *testing.T) {
 	peers, err := comp.ListPeers(ctx)
 	if err != nil || len(peers) != 3 {
 		t.Fatalf("expected 3 merged peers, got %d err=%v", len(peers), err)
+	}
+}
+
+func TestTONContractACLOpenMode(t *testing.T) {
+	ctx := context.Background()
+	mock := newMockTONClient()
+	mock.openMode = true
+
+	contractACL, err := NewTONContractACL(TONContractACLConfig{
+		ContractAddr: "0:1111111111111111111111111111111111111111111111111111111111111111",
+		Client:       mock,
+	})
+	if err != nil {
+		t.Fatalf("NewTONContractACL: %v", err)
+	}
+
+	stranger, _ := identity.Generate()
+	dec, err := contractACL.IsAuthorized(ctx, stranger.ADNLID)
+	if err != nil || !dec.Allowed {
+		t.Fatalf("expected unregistered peer allowed in open mode, got dec=%+v err=%v", dec, err)
 	}
 }
