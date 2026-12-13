@@ -108,10 +108,7 @@ func parseADNLRecordCell(rec *cell.Cell) (types.ADNLID, bool) {
 	if rec == nil {
 		return id, false
 	}
-	loader, err := rec.BeginParse()
-	if err != nil {
-		return id, false
-	}
+	loader := rec.BeginParse()
 	if loader.RefsNum() > 0 {
 		ref, err := loader.LoadRef()
 		if err == nil {

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -20,20 +21,24 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/Aloeidae/ton-mesh/pkg/acl"
 	"github.com/Aloeidae/ton-mesh/pkg/config"
 	"github.com/Aloeidae/ton-mesh/pkg/daemon"
 	"github.com/Aloeidae/ton-mesh/pkg/discovery"
 	"github.com/Aloeidae/ton-mesh/pkg/identity"
 	"github.com/Aloeidae/ton-mesh/pkg/relay"
+	"github.com/Aloeidae/ton-mesh/pkg/tunnel"
+	"github.com/Aloeidae/ton-mesh/pkg/types"
 )
 
 const (
-	appVersion      = "0.1.0"
+	appVersion      = "0.2.0"
 	protocolVersion = "ton-mesh/1"
-	cryptoSuite     = "Ed25519 + X25519 + HKDF-SHA256 + ChaCha20-Poly1305 + yamux"
+	cryptoSuite     = "Ed25519 + X25519 (+ optional ML-KEM-768) + HKDF-SHA256 + ChaCha20-Poly1305 + yamux"
 
 	defaultControlURL    = "http://127.0.0.1:19444"
 	defaultConfigPath    = "./ton-mesh.yaml"
+	defaultClientKeyFile = "./ton-mesh-client.key"
 	defaultRelayListen   = "0.0.0.0:19445"
 	defaultBootstrapAddr = "0.0.0.0:19446"
 )
@@ -59,6 +64,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 		err = cmdInit(subArgs, stdout, stderr)
 	case "up":
 		err = cmdUp(subArgs, stdout, stderr)
+	case "expose":
+		err = cmdExpose(subArgs, stdout, stderr)
+	case "connect":
+		err = cmdConnect(subArgs, stdout, stderr)
+	case "acl-hash":
+		err = cmdACLHash(subArgs, stdout, stderr)
 	case "status":
 		err = cmdStatus(subArgs, stdout, stderr)
 	case "peers":
@@ -101,6 +112,9 @@ Commands:
   keygen      Generate a new Ed25519 node keypair and print ADNL ID + Mesh IP
   init        Scaffold a ready-to-edit YAML configuration file
   up          Start the ton-mesh node daemon
+  expose      Expose a local TCP service behind an encrypted TON ACL tunnel
+  connect     Connect a local port to a remote ton-mesh expose tunnel
+  acl-hash    Compute a blinded 256-bit MeshACL lookup key from an ADNL ID + salt
   status      Query the running daemon status via local control API
   peers       List connected and discovered mesh peers
   ping        Send encrypted mesh pings to a peer by .ton name, Mesh IP, or ADNL ID
@@ -157,6 +171,7 @@ func cmdInit(args []string, stdout, stderr io.Writer) error {
 	nodeName := fs.String("name", "node.myteam.ton", "Mesh node FQDN (e.g. gpu-1.myteam.ton)")
 	meshName := fs.String("mesh", "myteam.ton", "Mesh network name (e.g. myteam.ton)")
 	aclContract := fs.String("acl-contract", "", "TON MeshACL smart contract address (enables ton-contract ACL mode)")
+	aclBlindSalt := fs.String("acl-blind-salt", "", "Optional secret salt for privacy-preserving blinded MeshACL lookups")
 	keyFile := fs.String("key", config.DefaultKeyFile, "Path to node Ed25519 keyfile")
 	genKey := fs.Bool("gen-key", false, "Also generate keyfile if it does not already exist")
 	force := fs.Bool("force", false, "Overwrite existing config file if present")
@@ -175,6 +190,9 @@ func cmdInit(args []string, stdout, stderr io.Writer) error {
 	if addr := strings.TrimSpace(*aclContract); addr != "" {
 		cfg.ACL.Mode = config.ACLModeTONContract
 		cfg.ACL.ContractAddress = addr
+	}
+	if salt := strings.TrimSpace(*aclBlindSalt); salt != "" {
+		cfg.ACL.BlindSalt = salt
 	}
 
 	if err := config.Save(*outPath, cfg); err != nil {
@@ -256,6 +274,292 @@ func cmdUp(args []string, stdout, stderr io.Writer) error {
 	<-ctx.Done()
 	fmt.Fprintf(stdout, "\nShutting down ton-mesh daemon...\n")
 	return d.Close()
+}
+
+func cmdExpose(args []string, stdout, stderr io.Writer) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return runExpose(ctx, args, stdout, stderr, nil)
+}
+
+func runExpose(ctx context.Context, args []string, stdout, stderr io.Writer, onReady func(addr string)) error {
+	fs := flag.NewFlagSet("expose", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	targetAddr := fs.String("target", "", "Local TCP target address to expose (e.g. 127.0.0.1:8080)")
+	listenAddr := fs.String("listen", tunnel.DefaultExposeListen, "TCP listen address for encrypted tunnel")
+	keyFile := fs.String("key", config.DefaultKeyFile, "Path to node Ed25519 keyfile (created if missing)")
+	aclFile := fs.String("acl", "", "Path to static ACL YAML file")
+	aclContract := fs.String("acl-contract", "", "TON MeshACL smart contract address (verified via TON liteservers)")
+	aclBlindSalt := fs.String("acl-blind-salt", "", "Optional secret salt for blinded MeshACL lookups")
+	network := fs.String("network", "mainnet", "TON network for --acl-contract (mainnet, testnet, config URL, or file path)")
+	cacheTTL := fs.Duration("cache-ttl", acl.DefaultCacheTTL, "On-chain ACL cache TTL")
+	domain := fs.String("domain", "", "Optional .ton domain or service label")
+	meshName := fs.String("mesh", "", "Optional mesh name (overrides default tunnel mesh ID)")
+	enablePQC := fs.Bool("pqc", false, "Require hybrid post-quantum handshake (X25519 + ML-KEM-768 + Ed25519)")
+	openMode := fs.Bool("open", false, "Allow any authenticated peer without ACL (unsafe for public endpoints)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	if strings.TrimSpace(*targetAddr) == "" {
+		return errors.New("usage: ton-mesh expose --target 127.0.0.1:8080 --listen :19443 --key node.key [--acl static.yaml | --acl-contract EQ...]")
+	}
+
+	id, err := identity.LoadOrGenerate(*keyFile)
+	if err != nil {
+		return fmt.Errorf("load key %q: %w", *keyFile, err)
+	}
+
+	var (
+		aclProv   types.ACLProvider
+		aclLabel  string
+		closeACL  func()
+		staticACL *acl.StaticACL
+	)
+
+	if path := strings.TrimSpace(*aclFile); path != "" {
+		st, count, err := tunnel.LoadStaticACLFile(path)
+		if err != nil {
+			return err
+		}
+		staticACL = st
+		aclProv = st
+		aclLabel = fmt.Sprintf("static (%s, %d peers)", path, count)
+	}
+
+	if addr := strings.TrimSpace(*aclContract); addr != "" {
+		cfgTarget, isFile := config.ResolveTONGlobalConfig(*network)
+		var aclOpts []acl.TONContractOption
+		if salt := strings.TrimSpace(*aclBlindSalt); salt != "" {
+			aclOpts = append(aclOpts, acl.WithBlindSalt([]byte(salt)))
+		}
+		var tonACL *acl.TONContractACL
+		if isFile {
+			tonACL, err = acl.ConnectTONContractACLFromFile(ctx, addr, cfgTarget, *cacheTTL, aclOpts...)
+		} else {
+			tonACL, err = acl.ConnectTONContractACL(ctx, addr, cfgTarget, *cacheTTL, aclOpts...)
+		}
+		if err != nil {
+			return fmt.Errorf("connect TON MeshACL %q: %w", addr, err)
+		}
+		closeACL = tonACL.Close
+		blindNote := ""
+		if tonACL.Blinded() {
+			blindNote = ", blinded"
+		}
+		if staticACL != nil {
+			aclProv = acl.NewCompositeACL(staticACL, tonACL)
+			aclLabel = fmt.Sprintf("composite (%s + ton-contract %s%s)", *aclFile, addr, blindNote)
+		} else {
+			aclProv = tonACL
+			aclLabel = fmt.Sprintf("ton-contract (%s via %s%s)", addr, *network, blindNote)
+		}
+	}
+
+	if aclProv == nil {
+		if *openMode {
+			aclProv = acl.NewStaticACL(acl.WithOpenMode(true))
+			aclLabel = "open (all authenticated peers)"
+		} else {
+			return errors.New("expose requires --acl <static.yaml>, --acl-contract <EQ...>, or explicit --open")
+		}
+	}
+	if closeACL != nil {
+		defer closeACL()
+	}
+
+	logger := log.New(stderr, "[ton-mesh expose] ", log.LstdFlags)
+	exposer, err := tunnel.NewExposer(tunnel.ExposeConfig{
+		Identity:   id,
+		TargetAddr: *targetAddr,
+		ListenAddr: *listenAddr,
+		ACL:        aclProv,
+		MeshID:     tunnel.ResolveMeshID(*meshName),
+		Domain:     strings.TrimSpace(*domain),
+		EnablePQC:  *enablePQC,
+		Logger:     logger,
+	})
+	if err != nil {
+		return err
+	}
+
+	if err := exposer.Start(ctx); err != nil {
+		return err
+	}
+	defer func() { _ = exposer.Close() }()
+
+	if onReady != nil {
+		onReady(exposer.ListenAddr())
+	}
+
+	handshakeLabel := "X25519 + Ed25519 (v1)"
+	if *enablePQC {
+		handshakeLabel = "X25519 + ML-KEM-768 + Ed25519 (v2 PQC)"
+	}
+
+	fmt.Fprintf(stdout, "ton-mesh expose v%s running\n", appVersion)
+	if d := strings.TrimSpace(*domain); d != "" {
+		fmt.Fprintf(stdout, "  Domain:    %s\n", d)
+	}
+	fmt.Fprintf(stdout, "  Target:    %s\n", *targetAddr)
+	fmt.Fprintf(stdout, "  Listen:    %s\n", exposer.ListenAddr())
+	fmt.Fprintf(stdout, "  ADNL ID:   %s\n", id.ADNLID.Hex())
+	fmt.Fprintf(stdout, "  PubKey:    %s\n", hex.EncodeToString(id.PublicKey))
+	fmt.Fprintf(stdout, "  ACL:       %s\n", aclLabel)
+	fmt.Fprintf(stdout, "  Handshake: %s\n", handshakeLabel)
+	fmt.Fprintf(stdout, "\nConnect from an authorized client:\n")
+	pqcFlag := ""
+	if *enablePQC {
+		pqcFlag = " --pqc"
+	}
+	fmt.Fprintf(stdout, "  ton-mesh connect --remote <host:port> --peer %s --listen 127.0.0.1:18080 --key client.key%s\n", id.ADNLID.Hex(), pqcFlag)
+	fmt.Fprintf(stdout, "\nPress Ctrl+C to stop.\n")
+
+	<-ctx.Done()
+	fmt.Fprintf(stdout, "\nShutting down ton-mesh expose...\n")
+	return exposer.Close()
+}
+
+func cmdConnect(args []string, stdout, stderr io.Writer) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return runConnect(ctx, args, stdout, stderr, nil)
+}
+
+func runConnect(ctx context.Context, args []string, stdout, stderr io.Writer, onReady func(addr string)) error {
+	fs := flag.NewFlagSet("connect", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	remoteAddr := fs.String("remote", "", "Remote ton-mesh expose host:port")
+	peer := fs.String("peer", "", "Expected remote peer 64-hex ADNL ID or Ed25519 public key")
+	listenAddr := fs.String("listen", tunnel.DefaultConnectListen, "Local TCP listen address")
+	keyFile := fs.String("key", defaultClientKeyFile, "Path to client Ed25519 keyfile (created if missing)")
+	meshName := fs.String("mesh", "", "Optional mesh name (must match expose --mesh if set)")
+	enablePQC := fs.Bool("pqc", false, "Require hybrid post-quantum handshake (X25519 + ML-KEM-768 + Ed25519)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	if strings.TrimSpace(*remoteAddr) == "" || strings.TrimSpace(*peer) == "" {
+		return errors.New("usage: ton-mesh connect --remote <host:port> --peer <adnl-hex-or-pubkey> --listen 127.0.0.1:18080 --key client.key [--pqc]")
+	}
+
+	id, err := identity.LoadOrGenerate(*keyFile)
+	if err != nil {
+		return fmt.Errorf("load key %q: %w", *keyFile, err)
+	}
+
+	logger := log.New(stderr, "[ton-mesh connect] ", log.LstdFlags)
+	conn, err := tunnel.NewConnector(tunnel.ConnectConfig{
+		Identity:   id,
+		RemoteAddr: *remoteAddr,
+		Peer:       *peer,
+		ListenAddr: *listenAddr,
+		MeshID:     tunnel.ResolveMeshID(*meshName),
+		EnablePQC:  *enablePQC,
+		Logger:     logger,
+	})
+	if err != nil {
+		return err
+	}
+
+	if err := conn.Start(ctx); err != nil {
+		return err
+	}
+	defer func() { _ = conn.Close() }()
+
+	if onReady != nil {
+		onReady(conn.ListenAddr())
+	}
+
+	handshakeLabel := "X25519 + Ed25519 (v1)"
+	if *enablePQC {
+		handshakeLabel = "X25519 + ML-KEM-768 + Ed25519 (v2 PQC)"
+	}
+
+	fmt.Fprintf(stdout, "ton-mesh connect v%s running\n", appVersion)
+	fmt.Fprintf(stdout, "  Local:     %s\n", conn.ListenAddr())
+	fmt.Fprintf(stdout, "  Remote:    %s\n", *remoteAddr)
+	fmt.Fprintf(stdout, "  Peer:      %s\n", *peer)
+	fmt.Fprintf(stdout, "  Client ID: %s\n", id.ADNLID.Hex())
+	fmt.Fprintf(stdout, "  Handshake: %s\n", handshakeLabel)
+	fmt.Fprintf(stdout, "\nPress Ctrl+C to stop.\n")
+
+	<-ctx.Done()
+	fmt.Fprintf(stdout, "\nShutting down ton-mesh connect...\n")
+	return conn.Close()
+}
+
+func cmdACLHash(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("acl-hash", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	adnlHex := fs.String("adnl", "", "Peer 64-hex ADNL ID")
+	pubkeyHex := fs.String("pubkey", "", "Peer 64-hex Ed25519 public key (alternative to --adnl)")
+	keyFile := fs.String("key", "", "Path to peer keyfile (alternative to --adnl)")
+	saltStr := fs.String("salt", "", "Secret mesh salt string (UTF-8)")
+	saltHex := fs.String("salt-hex", "", "Secret mesh salt as hex bytes (alternative to --salt)")
+	rawOut := fs.Bool("raw", false, "Print only the 64-char hex blinded ID")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	var (
+		adnlID types.ADNLID
+		err    error
+		hasID  bool
+	)
+	switch {
+	case strings.TrimSpace(*adnlHex) != "":
+		adnlID, err = types.ParseADNLID(*adnlHex)
+		if err != nil {
+			return err
+		}
+		hasID = true
+	case strings.TrimSpace(*pubkeyHex) != "":
+		clean := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(*pubkeyHex)), "0x")
+		b, err := hex.DecodeString(clean)
+		if err != nil {
+			return fmt.Errorf("invalid --pubkey hex: %w", err)
+		}
+		if len(b) != ed25519.PublicKeySize {
+			return fmt.Errorf("invalid --pubkey length: got %d bytes, want %d", len(b), ed25519.PublicKeySize)
+		}
+		adnlID = identity.DeriveADNLID(ed25519.PublicKey(b))
+		hasID = true
+	case strings.TrimSpace(*keyFile) != "":
+		id, err := identity.LoadFromFile(*keyFile)
+		if err != nil {
+			return fmt.Errorf("load key %q: %w", *keyFile, err)
+		}
+		adnlID = id.ADNLID
+		hasID = true
+	}
+	if !hasID {
+		return errors.New("usage: ton-mesh acl-hash (--adnl <hex> | --pubkey <hex> | --key <file>) (--salt <secret> | --salt-hex <hex>)")
+	}
+
+	var salt []byte
+	if h := strings.TrimSpace(*saltHex); h != "" {
+		clean := strings.TrimPrefix(strings.ToLower(h), "0x")
+		salt, err = hex.DecodeString(clean)
+		if err != nil {
+			return fmt.Errorf("invalid --salt-hex: %w", err)
+		}
+	} else {
+		salt = []byte(*saltStr)
+	}
+	if len(salt) == 0 {
+		return errors.New("--salt or --salt-hex must be non-empty")
+	}
+
+	blinded := acl.BlindADNLID(adnlID, salt)
+	if *rawOut {
+		fmt.Fprintln(stdout, blinded.Hex())
+		return nil
+	}
+	fmt.Fprintf(stdout, "ADNL ID:    %s\n", adnlID.Hex())
+	fmt.Fprintf(stdout, "Blinded ID: %s\n", blinded.Hex())
+	fmt.Fprintf(stdout, "Uint256:    0x%s\n", blinded.Hex())
+	return nil
 }
 
 func cmdStatus(args []string, stdout, stderr io.Writer) error {

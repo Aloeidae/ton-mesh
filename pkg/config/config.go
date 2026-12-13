@@ -49,6 +49,7 @@ type ACLConfig struct {
 	Mode            string             `yaml:"mode" json:"mode"`
 	ContractAddress string             `yaml:"contract_address,omitempty" json:"contract_address,omitempty"`
 	TONNetwork      string             `yaml:"ton_network,omitempty" json:"ton_network,omitempty"`
+	BlindSalt       string             `yaml:"blind_salt,omitempty" json:"blind_salt,omitempty"`
 	CacheTTLSeconds int                `yaml:"cache_ttl_seconds,omitempty" json:"cache_ttl_seconds,omitempty"`
 	AllowedPeers    []StaticPeerConfig `yaml:"allowed_peers,omitempty" json:"allowed_peers,omitempty"`
 }
@@ -63,6 +64,7 @@ type DiscoveryConfig struct {
 type Config struct {
 	MeshName            string                 `yaml:"mesh_name" json:"mesh_name"`
 	MeshID              string                 `yaml:"mesh_id,omitempty" json:"mesh_id,omitempty"`
+	MeshSalt            string                 `yaml:"mesh_salt,omitempty" json:"mesh_salt,omitempty"`
 	NodeName            string                 `yaml:"node_name" json:"node_name"`
 	KeyFile             string                 `yaml:"key_file" json:"key_file"`
 	ListenAddr          string                 `yaml:"listen_addr" json:"listen_addr"`
@@ -172,6 +174,19 @@ func Save(path string, cfg *Config) error {
 	if err := os.Rename(tmpPath, path); err != nil {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("commit config %q: %w", path, err)
+	}
+	return nil
+}
+
+func (c *Config) EffectiveBlindSalt() []byte {
+	if c == nil {
+		return nil
+	}
+	if s := strings.TrimSpace(c.ACL.BlindSalt); s != "" {
+		return []byte(s)
+	}
+	if s := strings.TrimSpace(c.MeshSalt); s != "" {
+		return []byte(s)
 	}
 	return nil
 }

@@ -515,14 +515,18 @@ func (d *Daemon) initNetworkProviders(ctx context.Context) error {
 		}
 
 		target, isFile := config.ResolveTONGlobalConfig(d.cfg.ACL.TONNetwork)
+		var aclOpts []acl.TONContractOption
+		if salt := d.cfg.EffectiveBlindSalt(); len(salt) > 0 {
+			aclOpts = append(aclOpts, acl.WithBlindSalt(salt))
+		}
 		var (
 			tonACL *acl.TONContractACL
 			err    error
 		)
 		if isFile {
-			tonACL, err = acl.ConnectTONContractACLFromFile(ctx, d.cfg.ACL.ContractAddress, target, cacheTTL)
+			tonACL, err = acl.ConnectTONContractACLFromFile(ctx, d.cfg.ACL.ContractAddress, target, cacheTTL, aclOpts...)
 		} else {
-			tonACL, err = acl.ConnectTONContractACL(ctx, d.cfg.ACL.ContractAddress, target, cacheTTL)
+			tonACL, err = acl.ConnectTONContractACL(ctx, d.cfg.ACL.ContractAddress, target, cacheTTL, aclOpts...)
 		}
 		if err != nil {
 			return fmt.Errorf("daemon: connect TON contract ACL: %w", err)

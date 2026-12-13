@@ -28,8 +28,8 @@ var (
 )
 
 type DHTBackend interface {
-	Store(ctx context.Context, id any, name []byte, index int32, value []byte, rule any, ttl time.Duration, ownerKey ed25519.PrivateKey) (storedCount int, idKey []byte, err error)
-	StoreAddress(ctx context.Context, addresses adnladdr.List, ttl time.Duration, ownerKey ed25519.PrivateKey) (storedCount int, adnlID []byte, err error)
+	Store(ctx context.Context, id any, name []byte, index int32, value []byte, rule any, ttl time.Duration, ownerKey ed25519.PrivateKey, copies int) (storedCount int, idKey []byte, err error)
+	StoreAddress(ctx context.Context, addresses adnladdr.List, ttl time.Duration, ownerKey ed25519.PrivateKey, copies int) (storedCount int, adnlID []byte, err error)
 	FindValue(ctx context.Context, key *dht.Key, continuation ...*dht.Continuation) (*dht.Value, *dht.Continuation, error)
 	FindAddresses(ctx context.Context, key []byte) (*adnladdr.List, ed25519.PublicKey, error)
 }
@@ -185,13 +185,13 @@ func (d *TONDHTDiscovery) Announce(ctx context.Context, rec *types.EndpointAnnou
 	keyName := DHTKeyForPeer(rec.MeshID, rec.ADNLID)
 	pubTL := keys.PublicKeyED25519{Key: ownerPub}
 
-	if _, _, err := d.backend.Store(ctx, pubTL, keyName, 0, payload, dht.UpdateRuleSignature{}, ttl, d.ownerKey); err != nil {
+	if _, _, err := d.backend.Store(ctx, pubTL, keyName, 0, payload, dht.UpdateRuleSignature{}, ttl, d.ownerKey, 0); err != nil {
 		return fmt.Errorf("ton dht store announcement: %w", err)
 	}
 
 	if d.publishAddr {
 		if addrList := buildADNLAddressList(rec.Endpoints, now, ttl); len(addrList.Addresses) > 0 {
-			if _, _, err := d.backend.StoreAddress(ctx, addrList, ttl, d.ownerKey); err != nil {
+			if _, _, err := d.backend.StoreAddress(ctx, addrList, ttl, d.ownerKey, 0); err != nil {
 				return fmt.Errorf("ton dht store address: %w", err)
 			}
 		}
@@ -300,18 +300,21 @@ func (d *TONDHTDiscovery) now() time.Time {
 }
 
 func buildADNLAddressList(endpoints []string, now time.Time, ttl time.Duration) adnladdr.List {
-	var addrs []adnladdr.Address
+	var addrs []*adnladdr.UDP
 	for _, ep := range endpoints {
 		ap, err := netip.ParseAddrPort(ep)
 		if err != nil {
 			continue
 		}
-		ip := net.IP(ap.Addr().AsSlice())
-		a, err := adnladdr.NewAddress(ip, int32(ap.Port()))
-		if err != nil {
+		addr := ap.Addr().Unmap()
+		if !addr.Is4() {
 			continue
 		}
-		addrs = append(addrs, a)
+		ip4 := addr.As4()
+		addrs = append(addrs, &adnladdr.UDP{
+			IP:   net.IPv4(ip4[0], ip4[1], ip4[2], ip4[3]).To4(),
+			Port: int32(ap.Port()),
+		})
 	}
 	ts := int32(now.Unix())
 	return adnladdr.List{

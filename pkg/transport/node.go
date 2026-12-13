@@ -51,9 +51,11 @@ type NodeConfig struct {
 	Discovery          types.DiscoveryProvider
 	RelayAddrs         []string
 	AllowedTargetCheck func(addr string) bool
+	TargetResolver     func(serviceAddr string) (string, error)
 	PacketHandler      func(from types.ADNLID, pkt []byte)
 	HandshakeTimeout   time.Duration
 	DialTimeout        time.Duration
+	EnablePQC          bool
 }
 
 type peerSession struct {
@@ -318,13 +320,21 @@ func (n *Node) acceptRelayLoop(ctx context.Context, relayAddr string, rc *relay.
 }
 
 func (n *Node) handleInboundConn(ctx context.Context, conn net.Conn, endpoint string, viaRelay bool) {
-	res, err := ServerHandshake(ctx, conn, n.cfg.PrivateKey, n.cfg.MeshID, n.cfg.ACL, n.cfg.HandshakeTimeout)
+	var (
+		res *HandshakeResult
+		err error
+	)
+	if n.cfg.EnablePQC {
+		res, err = ServerHandshakePQC(ctx, conn, n.cfg.PrivateKey, n.cfg.MeshID, n.cfg.ACL, n.cfg.HandshakeTimeout)
+	} else {
+		res, err = ServerHandshake(ctx, conn, n.cfg.PrivateKey, n.cfg.MeshID, n.cfg.ACL, n.cfg.HandshakeTimeout)
+	}
 	if err != nil {
 		_ = conn.Close()
 		return
 	}
 
-	ymxCfg := newYamuxConfig()
+	ymxCfg := NewYamuxConfig()
 	ymxSess, err := yamux.Server(res.Conn, ymxCfg)
 	if err != nil {
 		_ = res.Conn.Close()
@@ -354,7 +364,7 @@ func (n *Node) handleInboundConn(ctx context.Context, conn net.Conn, endpoint st
 	n.serveSessionStreams(ctx, sess)
 }
 
-func newYamuxConfig() *yamux.Config {
+func NewYamuxConfig() *yamux.Config {
 	cfg := yamux.DefaultConfig()
 	cfg.LogOutput = io.Discard
 	cfg.EnableKeepAlive = true
@@ -460,8 +470,18 @@ func (n *Node) handleTCPForwardStream(ctx context.Context, stream net.Conn) {
 		return
 	}
 
+	dialAddr := targetAddr
+	if n.cfg.TargetResolver != nil {
+		resolved, err := n.cfg.TargetResolver(targetAddr)
+		if err != nil {
+			writeStreamErr(stream, err.Error())
+			return
+		}
+		dialAddr = resolved
+	}
+
 	dialer := net.Dialer{Timeout: n.cfg.DialTimeout}
-	targetConn, err := dialer.DialContext(ctx, "tcp", targetAddr)
+	targetConn, err := dialer.DialContext(ctx, "tcp", dialAddr)
 	if err != nil {
 		writeStreamErr(stream, err.Error())
 		return
@@ -633,13 +653,18 @@ func (n *Node) getOrDialSession(ctx context.Context, target types.ADNLID) (*peer
 		return nil, fmt.Errorf("%w: %s", ErrNoEndpoints, target.ShortHex())
 	}
 
-	hsRes, err := ClientHandshake(ctx, rawConn, n.cfg.PrivateKey, n.cfg.MeshID, n.cfg.ACL, target, n.cfg.HandshakeTimeout)
+	var hsRes *HandshakeResult
+	if n.cfg.EnablePQC {
+		hsRes, err = ClientHandshakePQC(ctx, rawConn, n.cfg.PrivateKey, n.cfg.MeshID, n.cfg.ACL, target, n.cfg.HandshakeTimeout)
+	} else {
+		hsRes, err = ClientHandshake(ctx, rawConn, n.cfg.PrivateKey, n.cfg.MeshID, n.cfg.ACL, target, n.cfg.HandshakeTimeout)
+	}
 	if err != nil {
 		_ = rawConn.Close()
 		return nil, err
 	}
 
-	ymxSess, err := yamux.Client(hsRes.Conn, newYamuxConfig())
+	ymxSess, err := yamux.Client(hsRes.Conn, NewYamuxConfig())
 	if err != nil {
 		_ = hsRes.Conn.Close()
 		return nil, fmt.Errorf("transport: init yamux client: %w", err)
@@ -768,8 +793,11 @@ func (n *Node) DialStream(ctx context.Context, target types.ADNLID, serviceAddr 
 		return nil, err
 	}
 
-	stream, err := sess.yamux.Open()
+	stream, err := OpenTCPForwardStream(ctx, sess.yamux, serviceAddr)
 	if err != nil {
+		if !sess.yamux.IsClosed() {
+			return nil, err
+		}
 		// Drop stale session and retry once.
 		n.removeSession(sess)
 		sess.close()
@@ -777,10 +805,20 @@ func (n *Node) DialStream(ctx context.Context, target types.ADNLID, serviceAddr 
 		if err != nil {
 			return nil, err
 		}
-		stream, err = sess.yamux.Open()
-		if err != nil {
-			return nil, fmt.Errorf("transport: open yamux stream: %w", err)
-		}
+		return OpenTCPForwardStream(ctx, sess.yamux, serviceAddr)
+	}
+	return stream, nil
+}
+
+// OpenTCPForwardStream opens a multiplexed TCP forward stream over an authenticated yamux session.
+func OpenTCPForwardStream(ctx context.Context, sess *yamux.Session, serviceAddr string) (net.Conn, error) {
+	if len(serviceAddr) == 0 || len(serviceAddr) > maxForwardAddrLen {
+		return nil, fmt.Errorf("transport: invalid service address %q", serviceAddr)
+	}
+
+	stream, err := sess.Open()
+	if err != nil {
+		return nil, fmt.Errorf("transport: open yamux stream: %w", err)
 	}
 
 	stopCancel := context.AfterFunc(ctx, func() {

@@ -192,6 +192,15 @@ An **empty body** (`in.body.isEmpty()`) returns immediately to accept storage fe
        - If found: if `revoked` return `0`; if `expiresAt > 0 && expiresAt <= now_ts` return `0`; otherwise return `-1`.
        - If not found: if `st.mode == 0` (`MODE_WHITELIST`) return `0`; otherwise return `-1`.
 
+### 3.5 Privacy-Preserving Blinded Lookup Mode (`pkg/acl/ton_contract.go`)
+When a mesh secret salt is configured (`acl.blind_salt` or `mesh_salt`, or `TONContractACLConfig.BlindSalt`), `TONContractACL` derives a blinded 256-bit map key before calling `get_peer` or `is_authorized`:
+
+```text
+blinded_id = SHA256("ton-mesh:acl:v1" || salt || ADNLID[0..32])   (32 bytes)
+```
+
+Operators compute `blinded_id` offline via `ton-mesh acl-hash` and register it as the `adnlId` key in `MeshACL` (optionally setting `pubkey = 0` and `meshIp = 0`) so neither raw ADNL IDs nor public keys appear on-chain. When `BlindSalt` is empty, `TONContractACL` queries the raw `ADNLID` directly.
+
 ---
 
 ## 4. Transport Handshake, AEAD Cipher & `yamux` Streams

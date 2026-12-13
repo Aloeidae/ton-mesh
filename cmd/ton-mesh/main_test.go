@@ -3,6 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -139,4 +144,189 @@ func TestCLIStatusPeersAndPingAgainstLiveDaemons(t *testing.T) {
 	if !strings.Contains(out.String(), "NAME") || !strings.Contains(out.String(), "beta.cli.ton") || !strings.Contains(out.String(), idB.ADNLID.ShortHex()) {
 		t.Fatalf("unexpected peers table:\n%s", out.String())
 	}
+}
+
+func TestCLIACLHash(t *testing.T) {
+	tmpDir := t.TempDir()
+	keyPath := filepath.Join(tmpDir, "peer.key")
+	id, err := identity.Generate()
+	if err != nil {
+		t.Fatalf("identity.Generate: %v", err)
+	}
+	if err := id.SaveToFile(keyPath); err != nil {
+		t.Fatalf("SaveToFile: %v", err)
+	}
+
+	salt := "my-mesh-secret"
+	want := acl.BlindADNLID(id.ADNLID, []byte(salt)).Hex()
+
+	var out, errOut bytes.Buffer
+	if code := run([]string{"acl-hash", "--adnl", id.ADNLID.Hex(), "--salt", salt}, &out, &errOut); code != 0 {
+		t.Fatalf("acl-hash --adnl failed (%d): %s", code, errOut.String())
+	}
+	if !strings.Contains(out.String(), want) || !strings.Contains(out.String(), "0x"+want) {
+		t.Fatalf("unexpected acl-hash output:\n%s", out.String())
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"acl-hash", "--pubkey", hex.EncodeToString(id.PublicKey), "--salt", salt, "--raw"}, &out, &errOut); code != 0 {
+		t.Fatalf("acl-hash --pubkey failed (%d): %s", code, errOut.String())
+	}
+	if strings.TrimSpace(out.String()) != want {
+		t.Fatalf("acl-hash --pubkey --raw = %q, want %q", strings.TrimSpace(out.String()), want)
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"acl-hash", "--key", keyPath, "--salt-hex", hex.EncodeToString([]byte(salt)), "--raw"}, &out, &errOut); code != 0 {
+		t.Fatalf("acl-hash --key --salt-hex failed (%d): %s", code, errOut.String())
+	}
+	if strings.TrimSpace(out.String()) != want {
+		t.Fatalf("acl-hash --key --salt-hex = %q, want %q", strings.TrimSpace(out.String()), want)
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := run([]string{"acl-hash", "--adnl", id.ADNLID.Hex()}, &out, &errOut); code == 0 {
+		t.Fatalf("expected non-zero exit when --salt is omitted")
+	}
+}
+
+func TestCLIExposeAndConnectEndToEnd(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, "cli-tunnel:%s", r.URL.Path)
+	}))
+	defer backend.Close()
+	targetAddr := strings.TrimPrefix(backend.URL, "http://")
+
+	tmpDir := t.TempDir()
+	srvKey := filepath.Join(tmpDir, "srv.key")
+	cliKey := filepath.Join(tmpDir, "cli.key")
+	badKey := filepath.Join(tmpDir, "bad.key")
+
+	srvID, _ := identity.Generate()
+	cliID, _ := identity.Generate()
+	badID, _ := identity.Generate()
+	_ = srvID.SaveToFile(srvKey)
+	_ = cliID.SaveToFile(cliKey)
+	_ = badID.SaveToFile(badKey)
+
+	aclPath := filepath.Join(tmpDir, "static.yaml")
+	aclDoc := fmt.Sprintf("allowed_peers:\n  - adnl_id: %s\n    name: laptop\n", cliID.ADNLID.Hex())
+	if err := os.WriteFile(aclPath, []byte(aclDoc), 0o600); err != nil {
+		t.Fatalf("write static.yaml: %v", err)
+	}
+
+	// Missing ACL flag fails closed.
+	var noACLOut, noACLErr bytes.Buffer
+	if err := runExpose(ctx, []string{"--target", targetAddr, "--listen", "127.0.0.1:0", "--key", srvKey}, &noACLOut, &noACLErr, nil); err == nil {
+		t.Fatalf("expected expose without ACL flags to fail closed")
+	}
+
+	exposeCtx, exposeCancel := context.WithCancel(ctx)
+	defer exposeCancel()
+	exposeReady := make(chan string, 1)
+	exposeErrCh := make(chan error, 1)
+	var expOut, expErr bytes.Buffer
+	go func() {
+		exposeErrCh <- runExpose(exposeCtx, []string{
+			"--target", targetAddr,
+			"--listen", "127.0.0.1:0",
+			"--key", srvKey,
+			"--acl", aclPath,
+			"--domain", "api.myteam.ton",
+			"--pqc",
+		}, &expOut, &expErr, func(addr string) {
+			exposeReady <- addr
+		})
+	}()
+
+	var exposeAddr string
+	select {
+	case exposeAddr = <-exposeReady:
+	case err := <-exposeErrCh:
+		t.Fatalf("runExpose exited early: %v (stderr=%s)", err, expErr.String())
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for expose")
+	}
+
+	connCtx, connCancel := context.WithCancel(ctx)
+	defer connCancel()
+	connReady := make(chan string, 1)
+	connErrCh := make(chan error, 1)
+	var connOut, connErr bytes.Buffer
+	go func() {
+		connErrCh <- runConnect(connCtx, []string{
+			"--remote", exposeAddr,
+			"--peer", srvID.ADNLID.Hex(),
+			"--listen", "127.0.0.1:0",
+			"--key", cliKey,
+			"--pqc",
+		}, &connOut, &connErr, func(addr string) {
+			connReady <- addr
+		})
+	}()
+
+	var localAddr string
+	select {
+	case localAddr = <-connReady:
+	case err := <-connErrCh:
+		t.Fatalf("runConnect exited early: %v (stderr=%s)", err, connErr.String())
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for connect")
+	}
+
+	httpClient := &http.Client{Timeout: 3 * time.Second}
+	resp, err := httpClient.Get("http://" + localAddr + "/health")
+	if err != nil {
+		t.Fatalf("GET via CLI expose/connect tunnel: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if string(body) != "cli-tunnel:/health" {
+		t.Fatalf("got %q, want cli-tunnel:/health", string(body))
+	}
+
+	// Unauthorized client tunnel fails to forward traffic.
+	badCtx, badCancel := context.WithCancel(ctx)
+	defer badCancel()
+	badReady := make(chan string, 1)
+	badErrCh := make(chan error, 1)
+	var badOut, badErr bytes.Buffer
+	go func() {
+		badErrCh <- runConnect(badCtx, []string{
+			"--remote", exposeAddr,
+			"--peer", srvID.ADNLID.Hex(),
+			"--listen", "127.0.0.1:0",
+			"--key", badKey,
+			"--pqc",
+		}, &badOut, &badErr, func(addr string) {
+			badReady <- addr
+		})
+	}()
+
+	var badLocalAddr string
+	select {
+	case badLocalAddr = <-badReady:
+	case err := <-badErrCh:
+		t.Fatalf("unauthorized runConnect failed to bind: %v", err)
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for unauthorized connect")
+	}
+
+	if respBad, err := httpClient.Get("http://" + badLocalAddr + "/health"); err == nil {
+		_ = respBad.Body.Close()
+		t.Fatalf("expected unauthorized client request to fail, got HTTP %d", respBad.StatusCode)
+	}
+
+	badCancel()
+	connCancel()
+	exposeCancel()
+	<-badErrCh
+	<-connErrCh
+	<-exposeErrCh
 }

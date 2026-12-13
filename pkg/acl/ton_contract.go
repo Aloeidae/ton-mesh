@@ -3,6 +3,7 @@ package acl
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -24,7 +25,29 @@ const (
 	DefaultCacheTTL        = 30 * time.Second
 	GetterGetPeer          = "get_peer"
 	GetterIsAuthorized     = "is_authorized"
+	BlindedIDDomain        = "ton-mesh:acl:v1"
 )
+
+// BlindADNLID computes sha256("ton-mesh:acl:v1" || salt || adnlID) so raw node IDs stay off-chain.
+func BlindADNLID(id types.ADNLID, salt []byte) types.ADNLID {
+	h := sha256.New()
+	_, _ = h.Write([]byte(BlindedIDDomain))
+	_, _ = h.Write(salt)
+	_, _ = h.Write(id[:])
+	var out types.ADNLID
+	copy(out[:], h.Sum(nil))
+	return out
+}
+
+type TONContractOption func(*TONContractACLConfig)
+
+func WithBlindSalt(salt []byte) TONContractOption {
+	return func(c *TONContractACLConfig) {
+		if len(salt) > 0 {
+			c.BlindSalt = append([]byte(nil), salt...)
+		}
+	}
+}
 
 var (
 	ErrInvalidContractAddress = errors.New("invalid MeshACL contract address")
@@ -42,6 +65,7 @@ type TONContractACLConfig struct {
 	ContractAddr    string
 	Client          TONGetterClient
 	CacheTTL        time.Duration
+	BlindSalt       []byte
 	Clock           func() time.Time
 	CloseFunc       func()
 }
@@ -52,11 +76,12 @@ type aclCacheEntry struct {
 }
 
 type TONContractACL struct {
-	client   TONGetterClient
-	contract *address.Address
-	cacheTTL time.Duration
-	clock    func() time.Time
-	closeFn  func()
+	client    TONGetterClient
+	contract  *address.Address
+	cacheTTL  time.Duration
+	blindSalt []byte
+	clock     func() time.Time
+	closeFn   func()
 
 	mu    sync.RWMutex
 	cache map[types.ADNLID]aclCacheEntry
@@ -90,17 +115,23 @@ func NewTONContractACL(cfg TONContractACLConfig) (*TONContractACL, error) {
 		clock = time.Now
 	}
 
+	var saltCopy []byte
+	if len(cfg.BlindSalt) > 0 {
+		saltCopy = append([]byte(nil), cfg.BlindSalt...)
+	}
+
 	return &TONContractACL{
-		client:   cfg.Client,
-		contract: contract,
-		cacheTTL: ttl,
-		clock:    clock,
-		closeFn:  cfg.CloseFunc,
-		cache:    make(map[types.ADNLID]aclCacheEntry),
+		client:    cfg.Client,
+		contract:  contract,
+		cacheTTL:  ttl,
+		blindSalt: saltCopy,
+		clock:     clock,
+		closeFn:   cfg.CloseFunc,
+		cache:     make(map[types.ADNLID]aclCacheEntry),
 	}, nil
 }
 
-func ConnectTONContractACL(ctx context.Context, contractAddr string, globalConfigURL string, cacheTTL time.Duration) (*TONContractACL, error) {
+func ConnectTONContractACL(ctx context.Context, contractAddr string, globalConfigURL string, cacheTTL time.Duration, opts ...TONContractOption) (*TONContractACL, error) {
 	if globalConfigURL == "" {
 		globalConfigURL = MainnetGlobalConfigURL
 	}
@@ -108,18 +139,18 @@ func ConnectTONContractACL(ctx context.Context, contractAddr string, globalConfi
 	if err != nil {
 		return nil, fmt.Errorf("fetch TON global config %q: %w", globalConfigURL, err)
 	}
-	return connectTONContractACLWithConfig(ctx, contractAddr, cfg, cacheTTL)
+	return connectTONContractACLWithConfig(ctx, contractAddr, cfg, cacheTTL, opts...)
 }
 
-func ConnectTONContractACLFromFile(ctx context.Context, contractAddr string, configPath string, cacheTTL time.Duration) (*TONContractACL, error) {
+func ConnectTONContractACLFromFile(ctx context.Context, contractAddr string, configPath string, cacheTTL time.Duration, opts ...TONContractOption) (*TONContractACL, error) {
 	cfg, err := liteclient.GetConfigFromFile(configPath)
 	if err != nil {
 		return nil, fmt.Errorf("load TON global config %q: %w", configPath, err)
 	}
-	return connectTONContractACLWithConfig(ctx, contractAddr, cfg, cacheTTL)
+	return connectTONContractACLWithConfig(ctx, contractAddr, cfg, cacheTTL, opts...)
 }
 
-func connectTONContractACLWithConfig(ctx context.Context, contractAddr string, cfg *liteclient.GlobalConfig, cacheTTL time.Duration) (*TONContractACL, error) {
+func connectTONContractACLWithConfig(ctx context.Context, contractAddr string, cfg *liteclient.GlobalConfig, cacheTTL time.Duration, opts ...TONContractOption) (*TONContractACL, error) {
 	contract, err := parseTONAddress(contractAddr)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInvalidContractAddress, err)
@@ -131,21 +162,60 @@ func connectTONContractACLWithConfig(ctx context.Context, contractAddr string, c
 		return nil, fmt.Errorf("connect TON liteserver pool: %w", err)
 	}
 
-	api := ton.NewAPIClient(pool, ton.ProofCheckPolicyFast).WithRetryTimeout(3, 5*time.Second)
+	api := ton.NewAPIClient(pool, ton.ProofCheckPolicyFast).WithRetry(3).WithTimeout(5 * time.Second)
 	api.SetTrustedBlockFromConfig(cfg)
 
-	return NewTONContractACL(TONContractACLConfig{
+	aclCfg := TONContractACLConfig{
 		ContractAddress: contract,
 		Client:          api,
 		CacheTTL:        cacheTTL,
 		CloseFunc:       pool.Stop,
-	})
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&aclCfg)
+		}
+	}
+	return NewTONContractACL(aclCfg)
 }
 
 func (a *TONContractACL) Close() {
-	if a != nil && a.closeFn != nil {
+	if a == nil {
+		return
+	}
+	a.mu.Lock()
+	if len(a.blindSalt) > 0 {
+		clear(a.blindSalt)
+		a.blindSalt = nil
+	}
+	a.mu.Unlock()
+	if a.closeFn != nil {
 		a.closeFn()
 	}
+}
+
+func (a *TONContractACL) Blinded() bool {
+	if a == nil {
+		return false
+	}
+	a.mu.RLock()
+	blinded := len(a.blindSalt) > 0
+	a.mu.RUnlock()
+	return blinded
+}
+
+func (a *TONContractACL) LookupKey(id types.ADNLID) types.ADNLID {
+	if a == nil {
+		return id
+	}
+	a.mu.RLock()
+	if len(a.blindSalt) == 0 {
+		a.mu.RUnlock()
+		return id
+	}
+	blinded := BlindADNLID(id, a.blindSalt)
+	a.mu.RUnlock()
+	return blinded
 }
 
 func (a *TONContractACL) ContractAddress() *address.Address {
@@ -363,7 +433,7 @@ func (a *TONContractACL) evaluateAtBlock(ctx context.Context, block *ton.BlockID
 }
 
 func (a *TONContractACL) getPeerAtBlock(ctx context.Context, block *ton.BlockIDExt, id types.ADNLID) (*types.PeerInfo, bool, error) {
-	res, err := a.client.RunGetMethod(ctx, block, a.contract, GetterGetPeer, id.Uint256BigInt())
+	res, err := a.client.RunGetMethod(ctx, block, a.contract, GetterGetPeer, a.LookupKey(id).Uint256BigInt())
 	if err != nil {
 		return nil, false, fmt.Errorf("run %s: %w", GetterGetPeer, err)
 	}
@@ -374,7 +444,7 @@ func (a *TONContractACL) getPeerAtBlock(ctx context.Context, block *ton.BlockIDE
 }
 
 func (a *TONContractACL) isAuthorizedAtBlock(ctx context.Context, block *ton.BlockIDExt, id types.ADNLID, now time.Time) (bool, error) {
-	res, err := a.client.RunGetMethod(ctx, block, a.contract, GetterIsAuthorized, id.Uint256BigInt(), big.NewInt(now.Unix()))
+	res, err := a.client.RunGetMethod(ctx, block, a.contract, GetterIsAuthorized, a.LookupKey(id).Uint256BigInt(), big.NewInt(now.Unix()))
 	if err != nil {
 		return false, fmt.Errorf("run %s: %w", GetterIsAuthorized, err)
 	}

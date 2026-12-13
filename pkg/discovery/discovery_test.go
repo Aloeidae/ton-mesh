@@ -39,7 +39,7 @@ func mockCompositeKey(id []byte, name []byte, index int32) string {
 	return hex.EncodeToString(id) + ":" + hex.EncodeToString(name)
 }
 
-func (m *mockDHTBackend) Store(ctx context.Context, id any, name []byte, index int32, value []byte, rule any, ttl time.Duration, ownerKey ed25519.PrivateKey) (int, []byte, error) {
+func (m *mockDHTBackend) Store(ctx context.Context, id any, name []byte, index int32, value []byte, rule any, ttl time.Duration, ownerKey ed25519.PrivateKey, copies int) (int, []byte, error) {
 	pub, ok := id.(keys.PublicKeyED25519)
 	if !ok {
 		return 0, nil, errors.New("expected keys.PublicKeyED25519")
@@ -68,7 +68,7 @@ func (m *mockDHTBackend) Store(ctx context.Context, id any, name []byte, index i
 	return 1, adnlID[:], nil
 }
 
-func (m *mockDHTBackend) StoreAddress(ctx context.Context, addresses adnladdr.List, ttl time.Duration, ownerKey ed25519.PrivateKey) (int, []byte, error) {
+func (m *mockDHTBackend) StoreAddress(ctx context.Context, addresses adnladdr.List, ttl time.Duration, ownerKey ed25519.PrivateKey, copies int) (int, []byte, error) {
 	pub := ownerKey.Public().(ed25519.PublicKey)
 	adnlID := identity.DeriveADNLID(pub)
 	m.mu.Lock()

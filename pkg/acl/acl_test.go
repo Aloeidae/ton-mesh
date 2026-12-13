@@ -3,6 +3,7 @@ package acl
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"errors"
 	"math/big"
 	"net/netip"
@@ -404,4 +405,151 @@ func TestTONContractACLOpenMode(t *testing.T) {
 	if err != nil || !dec.Allowed {
 		t.Fatalf("expected unregistered peer allowed in open mode, got dec=%+v err=%v", dec, err)
 	}
+}
+
+func TestBlindADNLIDDeterministicAndDomainSeparated(t *testing.T) {
+	peer, _ := identity.Generate()
+	saltA := []byte("mesh-secret-alpha")
+	saltB := []byte("mesh-secret-beta")
+
+	got := BlindADNLID(peer.ADNLID, saltA)
+	h := sha256.New()
+	h.Write([]byte("ton-mesh:acl:v1"))
+	h.Write(saltA)
+	h.Write(peer.ADNLID[:])
+	var want types.ADNLID
+	copy(want[:], h.Sum(nil))
+
+	if got != want {
+		t.Fatalf("BlindADNLID = %s, want %s", got.Hex(), want.Hex())
+	}
+	if got == peer.ADNLID {
+		t.Fatalf("blinded ID must differ from raw ADNL ID")
+	}
+	if BlindADNLID(peer.ADNLID, saltB) == got {
+		t.Fatalf("different salts must produce different blinded IDs")
+	}
+}
+
+func TestTONContractACLBlindedMode(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	alice, _ := identity.Generate()
+	bob, _ := identity.Generate()
+	salt := []byte("team-private-salt-42")
+	blindedAlice := BlindADNLID(alice.ADNLID, salt)
+
+	mock := newMockTONClient()
+	// Register alice on-chain solely under her blinded ID with pubkey=0 so no identity leaks.
+	mock.setPeer(blindedAlice, &mockOnChainPeer{
+		pubkey:    nil,
+		meshIP:    0,
+		roles:     types.RoleMember,
+		expiresAt: now.Add(time.Hour).Unix(),
+		revoked:   false,
+	})
+	// Register bob under his raw ADNL ID to verify blinded mode does not match raw keys.
+	mock.setPeer(bob.ADNLID, &mockOnChainPeer{
+		pubkey:    bob.PublicKey,
+		meshIP:    IPv4ToUint32(bob.MeshIP),
+		roles:     types.RoleMember,
+		expiresAt: 0,
+		revoked:   false,
+	})
+
+	contractAddr := address.NewAddress(0, 0, make([]byte, 32))
+	blindedACL, err := NewTONContractACL(TONContractACLConfig{
+		ContractAddress: contractAddr,
+		Client:          mock,
+		CacheTTL:        30 * time.Second,
+		BlindSalt:       salt,
+		Clock:           clock,
+	})
+	if err != nil {
+		t.Fatalf("NewTONContractACL(blinded): %v", err)
+	}
+	if !blindedACL.Blinded() {
+		t.Fatalf("expected Blinded() == true")
+	}
+	if blindedACL.LookupKey(alice.ADNLID) != blindedAlice {
+		t.Fatalf("LookupKey mismatch: got %s, want %s", blindedACL.LookupKey(alice.ADNLID), blindedAlice)
+	}
+
+	dec, err := blindedACL.IsAuthorized(ctx, alice.ADNLID)
+	if err != nil || !dec.Allowed {
+		t.Fatalf("expected alice allowed via blinded lookup, got dec=%+v err=%v", dec, err)
+	}
+	if dec.Peer == nil || dec.Peer.ADNLID != alice.ADNLID {
+		t.Fatalf("expected returned PeerInfo to retain real ADNLID, got %+v", dec.Peer)
+	}
+	if len(dec.Peer.PublicKey) != 0 {
+		t.Fatalf("expected empty on-chain pubkey for privacy record, got %x", dec.Peer.PublicKey)
+	}
+
+	okOnChain, err := blindedACL.CheckAuthorizedOnChain(ctx, alice.ADNLID, now)
+	if err != nil || !okOnChain {
+		t.Fatalf("CheckAuthorizedOnChain(alice) = %v, err=%v", okOnChain, err)
+	}
+	peerOnChain, found, err := blindedACL.GetPeerOnChain(ctx, alice.ADNLID)
+	if err != nil || !found || peerOnChain.ADNLID != alice.ADNLID {
+		t.Fatalf("GetPeerOnChain(alice) = (%+v, %v, %v)", peerOnChain, found, err)
+	}
+
+	decBob, err := blindedACL.IsAuthorized(ctx, bob.ADNLID)
+	if err != nil || decBob.Allowed {
+		t.Fatalf("expected raw-registered bob denied in blinded mode, got dec=%+v err=%v", decBob, err)
+	}
+
+	// Wrong salt must deny alice.
+	wrongSaltACL, err := NewTONContractACL(TONContractACLConfig{
+		ContractAddress: contractAddr,
+		Client:          mock,
+		BlindSalt:       []byte("wrong-salt"),
+		Clock:           clock,
+	})
+	if err != nil {
+		t.Fatalf("NewTONContractACL(wrong salt): %v", err)
+	}
+	decWrong, err := wrongSaltACL.IsAuthorized(ctx, alice.ADNLID)
+	if err != nil || decWrong.Allowed {
+		t.Fatalf("expected alice denied with wrong salt, got dec=%+v err=%v", decWrong, err)
+	}
+
+	// Raw mode (no BlindSalt) still works unchanged for bob and denies blinded-only alice.
+	rawACL, err := NewTONContractACL(TONContractACLConfig{
+		ContractAddress: contractAddr,
+		Client:          mock,
+		Clock:           clock,
+	})
+	if err != nil {
+		t.Fatalf("NewTONContractACL(raw): %v", err)
+	}
+	if rawACL.Blinded() {
+		t.Fatalf("expected raw mode Blinded() == false")
+	}
+	decRawBob, err := rawACL.IsAuthorized(ctx, bob.ADNLID)
+	if err != nil || !decRawBob.Allowed {
+		t.Fatalf("expected bob allowed in raw mode, got dec=%+v err=%v", decRawBob, err)
+	}
+	decRawAlice, err := rawACL.IsAuthorized(ctx, alice.ADNLID)
+	if err != nil || decRawAlice.Allowed {
+		t.Fatalf("expected blinded-only alice denied in raw mode, got dec=%+v err=%v", decRawAlice, err)
+	}
+
+	// On-chain revocation of blinded ID is picked up after Sync.
+	mock.setPeer(blindedAlice, &mockOnChainPeer{
+		roles:   types.RoleMember,
+		revoked: true,
+	})
+	if err := blindedACL.Sync(ctx); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	decRevoked, err := blindedACL.IsAuthorized(ctx, alice.ADNLID)
+	if err != nil || decRevoked.Allowed {
+		t.Fatalf("expected alice denied after blinded revocation, got dec=%+v err=%v", decRevoked, err)
+	}
+
+	blindedACL.Close()
 }

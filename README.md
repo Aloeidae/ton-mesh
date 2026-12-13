@@ -1,10 +1,12 @@
 # ton-mesh
 
-Peer-to-peer encrypted overlay network built on TON.
+[![CI](https://github.com/Aloeidae/ton-mesh/actions/workflows/ci.yml/badge.svg)](https://github.com/Aloeidae/ton-mesh/actions/workflows/ci.yml)
+
+Peer-to-peer encrypted overlay network and zero-trust tunnel built on TON.
 
 Node identity, discovery, naming, and access control run on TON (ADNL, Kademlia DHT, `.ton` DNS, and a Tolk smart contract) instead of a central coordination server.
 
-[Overview](#overview) | [Quick Start](#quick-start) | [Configuration](#configuration) | [MeshACL Contract](#meshacl-contract) | [Architecture](docs/ARCHITECTURE.md) | [Protocol](docs/PROTOCOL.md) | [Roadmap](#roadmap)
+[Overview](#overview) | [Quick Start](#quick-start) | [Point-to-Point Tunnels](#point-to-point-tunnels-expose--connect) | [Blinded MeshACL Privacy](#privacy-preserving-blinded-meshacl) | [Configuration](#configuration) | [MeshACL Contract](#meshacl-contract) | [Architecture](docs/ARCHITECTURE.md) | [Protocol](docs/PROTOCOL.md)
 
 <p align="center">
   <a href="https://github.com/Aloeidae/ton-mesh/raw/main/assets/ton-mesh-explainer.mp4">
@@ -21,11 +23,12 @@ Node identity, discovery, naming, and access control run on TON (ADNL, Kademlia 
 Traditional mesh VPNs rely on a central coordinator (SaaS or self-hosted) to distribute keys, assign IPs, and enforce ACLs. `ton-mesh` moves that control plane onto TON:
 
 - **Identity**: Standard Ed25519 keypair mapped to a 256-bit TON ADNL ID and a deterministic `10.69.0.0/16` overlay IP.
-- **Access Control**: On-chain `MeshACL` smart contract (Tolk 1.5) supporting whitelists, instant revocation, role bitmasks, expiration timestamps, and NFT-gated modes. Static local policies are also supported.
+- **Access Control**: On-chain `MeshACL` smart contract (Tolk 1.5) verified directly via TON liteservers, supporting whitelists, instant revocation, role bitmasks, expiration timestamps, NFT-gated modes, optional blinded peer IDs, and static local policies.
 - **Discovery**: Self-signed peer endpoint records published to TON DHT, with an HTTP/UDP bootstrap directory option for private or LAN meshes.
-- **Transport**: Mutual-authenticated X25519 + Ed25519 handshake, ChaCha20-Poly1305 AEAD framing with monotonic nonces, and `yamux` stream multiplexing.
+- **Transport**: Mutual-authenticated X25519 + Ed25519 handshake (with optional hybrid ML-KEM-768 post-quantum mode via `--pqc`), ChaCha20-Poly1305 AEAD framing with monotonic nonces, and `yamux` stream multiplexing.
+- **2-Command Tunnels**: Expose any local TCP service with `ton-mesh expose` and dial it with `ton-mesh connect`, reusing the full transport and ACL stack without writing a mesh config.
 - **NAT Traversal**: Optional zero-knowledge TCP relay (`ton-mesh relay`) that bridges peers behind symmetric NATs without seeing plaintext or session keys.
-- **Local Interfaces**: Built-in `.ton` / mesh UDP DNS responder, SOCKS5 proxy, TCP port forwarder, HTTP control API, and an in-memory L3 TUN router with source-IP anti-spoofing.
+- **Local Interfaces**: Built-in `.ton` / mesh UDP DNS responder, SOCKS5 proxy, TCP port forwarder, HTTP control API + `/metrics`, and L3 TUN router (in-memory + Linux `/dev/net/tun`) with source-IP anti-spoofing.
 
 ---
 
@@ -47,7 +50,7 @@ Traditional mesh VPNs rely on a central coordinator (SaaS or self-hosted) to dis
 
 ### 1. Build
 
-Requires **Go 1.26+**.
+Requires **Go 1.24+**.
 
 ```bash
 git clone https://github.com/Aloeidae/ton-mesh.git
@@ -101,6 +104,81 @@ Useful for peers behind symmetric NATs or isolated LAN/CI networks:
 
 ---
 
+## Point-to-Point Tunnels (`expose` & `connect`)
+
+When you only need to expose a single internal service (SSH, Postgres, an admin API, or a local GPU endpoint) without deploying a full mesh config, use the 2-command tunnel workflow. Both commands run the same Ed25519 + X25519 (+ optional ML-KEM-768 `--pqc`) ChaCha20-Poly1305 + `yamux` transport and verify peers directly against static YAML or TON liteservers.
+
+### 1. Expose a local service
+
+With a static allowlist (`static.yaml`):
+
+```bash
+./bin/ton-mesh expose \
+  --target 127.0.0.1:8080 \
+  --listen :19443 \
+  --key node.key \
+  --acl static.yaml \
+  --domain api.myteam.ton \
+  --pqc
+```
+
+Or backed directly by an on-chain `MeshACL` contract via TON liteservers (fail-closed, periodic revocation checks):
+
+```bash
+./bin/ton-mesh expose \
+  --target 127.0.0.1:8080 \
+  --listen :19443 \
+  --key node.key \
+  --acl-contract EQ... \
+  --network testnet \
+  --acl-blind-salt "my-mesh-secret" \
+  --pqc
+```
+
+Example `static.yaml`:
+
+```yaml
+allowed_peers:
+  - adnl_id: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+    name: laptop
+```
+
+### 2. Connect from an authorized client
+
+```bash
+./bin/ton-mesh connect \
+  --remote 203.0.113.10:19443 \
+  --peer <server-adnl-hex-or-ed25519-pubkey> \
+  --listen 127.0.0.1:18080 \
+  --key client.key \
+  --pqc
+```
+
+Traffic sent to `127.0.0.1:18080` is multiplexed over the encrypted tunnel and forwarded strictly to the exposed `--target` on the remote host. Peers not authorized by the ACL are rejected during the handshake before ephemeral key exchange.
+
+---
+
+## Privacy-Preserving Blinded `MeshACL`
+
+Storing raw peer ADNL IDs on a public TON ledger reveals which node identities belong to the same mesh. Blinded mode keeps the device graph off-chain without modifying the `MeshACL` contract.
+
+When a shared secret salt is configured (`acl.blind_salt` or `mesh_salt` in `ton-mesh.yaml`, or `--acl-blind-salt` on `expose` / `init`), `TONContractACL` hashes every peer ID before querying `get_peer` and `is_authorized`:
+
+```text
+blinded_id = SHA256("ton-mesh:acl:v1" || salt || adnl_id)
+```
+
+Compute a peer's 256-bit blinded key locally with `acl-hash` and register that hash on-chain (with `pubkey = 0` so raw public keys never touch the ledger):
+
+```bash
+./bin/ton-mesh acl-hash --adnl <64-hex-adnl-id> --salt "my-mesh-secret"
+# Also accepts --pubkey <64-hex> or --key ./node.key, and --raw for scripts
+```
+
+Leaving the salt empty keeps standard raw ADNL ID lookups unchanged.
+
+---
+
 ## Configuration
 
 Example `ton-mesh.yaml`:
@@ -123,6 +201,7 @@ acl:
   mode: ton-contract # static | ton-contract | composite | open
   contract_address: EQ...
   ton_network: testnet # mainnet | testnet | URL or local global.config.json
+  blind_salt: "" # optional secret salt for blinded on-chain MeshACL lookups
   cache_ttl_seconds: 30
   allowed_peers:
     - adnl_id: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
@@ -186,20 +265,21 @@ Modes:
 
 ```text
 ton-mesh/
-├── cmd/ton-mesh/       # CLI (keygen, init, up, status, peers, ping, relay, bootstrap)
+├── cmd/ton-mesh/       # CLI (keygen, init, up, expose, connect, acl-hash, status, peers, ping, relay, bootstrap)
 ├── contracts/          # Tolk MeshACL contract, TS wrappers, deploy script, sandbox tests
 ├── docs/               # Architecture overview and wire/ABI specification
 ├── pkg/
-│   ├── acl/            # TONContractACL, StaticACL, CompositeACL
+│   ├── acl/            # TONContractACL (raw & blinded), StaticACL, CompositeACL
 │   ├── config/         # YAML schema, defaults, validation
-│   ├── daemon/         # Node orchestrator and local HTTP control API
+│   ├── daemon/         # Node orchestrator, local HTTP control API, /metrics
 │   ├── discovery/      # TON DHT, HTTP/UDP bootstrap, in-memory discovery
 │   ├── dns/            # TEP-81 .ton resolver and UDP DNS responder
 │   ├── identity/       # Ed25519 keys, ADNL ID, 10.69.0.0/16 IP, signed records
 │   ├── proxy/          # SOCKS5 proxy and TCP service forwarder
 │   ├── relay/          # Zero-knowledge TCP relay server and client
-│   ├── transport/      # X25519/Ed25519 handshake, ChaCha20-Poly1305 AEAD, yamux
-│   ├── tun/            # Virtual TUN interface and anti-spoofing IPv4 router
+│   ├── transport/      # X25519/Ed25519 + ML-KEM-768 PQC handshake, ChaCha20-Poly1305 AEAD, yamux, QUIC
+│   ├── tun/            # Virtual TUN interface, Linux /dev/net/tun, anti-spoofing IPv4 router
+│   ├── tunnel/         # Point-to-point expose/connect tunnel runtime
 │   └── types/          # Shared types and provider interfaces
 └── tests/integration/  # Multi-node direct, ACL revocation, and NAT-relayed E2E tests
 ```
@@ -235,8 +315,14 @@ cd contracts && npm test
 - [x] Mutual-auth ChaCha20-Poly1305 encrypted tunnels over `yamux`
 - [x] Zero-knowledge TCP NAT relay, SOCKS5 proxy, TCP forwarder, local UDP DNS, virtual TUN router
 
-### v0.2 (Planned)
-- [ ] OS-native TUN adapters (WinTun on Windows, `/dev/net/tun` on Linux, `utun` on macOS)
+### v0.2 (Current)
+- [x] Hybrid post-quantum handshake (X25519 + ML-KEM-768 + Ed25519) and QUIC transport primitives
+- [x] 2-command point-to-point tunnels (`ton-mesh expose` / `ton-mesh connect`)
+- [x] Privacy-preserving blinded `MeshACL` peer ID lookups (`ton-mesh acl-hash`, `acl.blind_salt`)
+- [x] Linux `/dev/net/tun` adapter, Prometheus `/metrics`, and optional control API bearer auth
+
+### Next
+- [ ] Windows (WinTun) and macOS (`utun`) OS-native TUN adapters
 - [ ] TON payment-channel incentivized relays
 - [ ] Multi-hop onion routing across relay nodes
 - [ ] On-chain NFT item ownership proofs for `MODE_NFT_GATED` meshes

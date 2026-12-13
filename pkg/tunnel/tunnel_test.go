@@ -1,0 +1,480 @@
+package tunnel
+
+import (
+	"context"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/Aloeidae/ton-mesh/pkg/acl"
+	"github.com/Aloeidae/ton-mesh/pkg/identity"
+	"github.com/Aloeidae/ton-mesh/pkg/types"
+	"github.com/xssnick/tonutils-go/address"
+	"github.com/xssnick/tonutils-go/ton"
+)
+
+func TestParsePeerSpec(t *testing.T) {
+	id, err := identity.Generate()
+	if err != nil {
+		t.Fatalf("identity.Generate: %v", err)
+	}
+	pubHex := hex.EncodeToString(id.PublicKey)
+	adnlHex := id.ADNLID.Hex()
+
+	spec, err := ParsePeerSpec("adnl:" + adnlHex)
+	if err != nil || spec.ExactID != id.ADNLID {
+		t.Fatalf("adnl: prefix failed: spec=%+v err=%v", spec, err)
+	}
+
+	spec, err = ParsePeerSpec(adnlHex + ".adnl")
+	if err != nil || spec.ExactID != id.ADNLID {
+		t.Fatalf(".adnl suffix failed: spec=%+v err=%v", spec, err)
+	}
+
+	spec, err = ParsePeerSpec("pubkey:" + pubHex)
+	if err != nil || spec.ExactID != id.ADNLID {
+		t.Fatalf("pubkey: prefix failed: spec=%+v err=%v", spec, err)
+	}
+
+	spec, err = ParsePeerSpec("ed25519:" + pubHex)
+	if err != nil || spec.ExactID != id.ADNLID {
+		t.Fatalf("ed25519: prefix failed: spec=%+v err=%v", spec, err)
+	}
+
+	spec, err = ParsePeerSpec(pubHex)
+	if err != nil || len(spec.AllowedIDs) != 2 {
+		t.Fatalf("bare 64-hex failed: spec=%+v err=%v", spec, err)
+	}
+	dec, err := spec.ACLProvider().IsAuthorized(context.Background(), id.ADNLID)
+	if err != nil || !dec.Allowed {
+		t.Fatalf("expected bare pubkey spec to authorize derived ADNL ID, dec=%+v err=%v", dec, err)
+	}
+
+	if _, err := ParsePeerSpec("not-hex"); err == nil {
+		t.Fatalf("expected error on invalid peer spec")
+	}
+}
+
+func TestLoadStaticACLFileFormats(t *testing.T) {
+	ctx := context.Background()
+	alice, _ := identity.Generate()
+	bob, _ := identity.Generate()
+	charlie, _ := identity.Generate()
+
+	dir := t.TempDir()
+
+	standalonePath := filepath.Join(dir, "static.yaml")
+	standaloneYAML := fmt.Sprintf(`
+allowed_peers:
+  - adnl_id: %s
+    name: alice
+  - pubkey: %s
+    name: bob
+`, alice.ADNLID.Hex(), hex.EncodeToString(bob.PublicKey))
+	if err := os.WriteFile(standalonePath, []byte(standaloneYAML), 0o600); err != nil {
+		t.Fatalf("write standalone acl: %v", err)
+	}
+
+	stACL, count, err := LoadStaticACLFile(standalonePath)
+	if err != nil || count != 2 {
+		t.Fatalf("LoadStaticACLFile(standalone): count=%d err=%v", count, err)
+	}
+	if dec, _ := stACL.IsAuthorized(ctx, alice.ADNLID); !dec.Allowed {
+		t.Fatalf("expected alice allowed")
+	}
+	if dec, _ := stACL.IsAuthorized(ctx, bob.ADNLID); !dec.Allowed {
+		t.Fatalf("expected bob allowed by pubkey")
+	}
+	if dec, _ := stACL.IsAuthorized(ctx, charlie.ADNLID); dec.Allowed {
+		t.Fatalf("expected charlie denied")
+	}
+
+	listPath := filepath.Join(dir, "list.yaml")
+	listYAML := fmt.Sprintf("peers:\n  - %s\n", alice.ADNLID.Hex())
+	if err := os.WriteFile(listPath, []byte(listYAML), 0o600); err != nil {
+		t.Fatalf("write list acl: %v", err)
+	}
+	listACL, count, err := LoadStaticACLFile(listPath)
+	if err != nil || count != 1 {
+		t.Fatalf("LoadStaticACLFile(list): count=%d err=%v", count, err)
+	}
+	if dec, _ := listACL.IsAuthorized(ctx, alice.ADNLID); !dec.Allowed {
+		t.Fatalf("expected alice allowed in list acl")
+	}
+
+	fullCfgPath := filepath.Join(dir, "ton-mesh.yaml")
+	fullYAML := fmt.Sprintf(`
+mesh_name: team.ton
+acl:
+  mode: static
+  allowed_peers:
+    - adnl_id: %s
+      name: bob
+`, bob.ADNLID.Hex())
+	if err := os.WriteFile(fullCfgPath, []byte(fullYAML), 0o600); err != nil {
+		t.Fatalf("write full config: %v", err)
+	}
+	fullACL, count, err := LoadStaticACLFile(fullCfgPath)
+	if err != nil || count != 1 {
+		t.Fatalf("LoadStaticACLFile(full): count=%d err=%v", count, err)
+	}
+	if dec, _ := fullACL.IsAuthorized(ctx, bob.ADNLID); !dec.Allowed {
+		t.Fatalf("expected bob allowed from full config")
+	}
+}
+
+func TestExposeAndConnectAuthorizedAndUnauthorized(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, "hello:%s", r.URL.Path)
+	}))
+	defer backend.Close()
+	targetAddr := strings.TrimPrefix(backend.URL, "http://")
+
+	srvID, _ := identity.Generate()
+	clientID, _ := identity.Generate()
+	intruderID, _ := identity.Generate()
+	wrongPeerID, _ := identity.Generate()
+
+	staticACL := acl.NewStaticACL()
+	staticACL.AllowPeer(&types.PeerInfo{
+		ADNLID: clientID.ADNLID,
+		Name:   "authorized-client",
+		Roles:  types.RoleMember,
+	})
+
+	exposer, err := NewExposer(ExposeConfig{
+		Identity:        srvID,
+		TargetAddr:      targetAddr,
+		ListenAddr:      "127.0.0.1:0",
+		ACL:             staticACL,
+		Domain:          "api.myteam.ton",
+		EnforceInterval: 50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewExposer: %v", err)
+	}
+	if err := exposer.Start(ctx); err != nil {
+		t.Fatalf("Exposer.Start: %v", err)
+	}
+	defer func() { _ = exposer.Close() }()
+
+	// 1. Authorized client connecting by server ADNL ID succeeds.
+	connByADNL, err := NewConnector(ConnectConfig{
+		Identity:   clientID,
+		RemoteAddr: exposer.ListenAddr(),
+		Peer:       srvID.ADNLID.Hex(),
+		ListenAddr: "127.0.0.1:0",
+	})
+	if err != nil {
+		t.Fatalf("NewConnector(adnl): %v", err)
+	}
+	if err := connByADNL.Start(ctx); err != nil {
+		t.Fatalf("Connector.Start: %v", err)
+	}
+	defer func() { _ = connByADNL.Close() }()
+
+	httpClient := &http.Client{Timeout: 3 * time.Second}
+	resp, err := httpClient.Get("http://" + connByADNL.ListenAddr() + "/v1/ping")
+	if err != nil {
+		t.Fatalf("HTTP GET via tunnel (ADNL): %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if string(body) != "hello:/v1/ping" {
+		t.Fatalf("unexpected tunnel response: %q", string(body))
+	}
+
+	// 2. Authorized client connecting by raw server Ed25519 public key succeeds.
+	connByPub, err := NewConnector(ConnectConfig{
+		Identity:   clientID,
+		RemoteAddr: exposer.ListenAddr(),
+		Peer:       hex.EncodeToString(srvID.PublicKey),
+		ListenAddr: "127.0.0.1:0",
+	})
+	if err != nil {
+		t.Fatalf("NewConnector(pubkey): %v", err)
+	}
+	if err := connByPub.Start(ctx); err != nil {
+		t.Fatalf("Connector(pubkey).Start: %v", err)
+	}
+	defer func() { _ = connByPub.Close() }()
+
+	resp2, err := httpClient.Get("http://" + connByPub.ListenAddr() + "/v1/pubkey")
+	if err != nil {
+		t.Fatalf("HTTP GET via tunnel (pubkey): %v", err)
+	}
+	body2, _ := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if string(body2) != "hello:/v1/pubkey" {
+		t.Fatalf("unexpected pubkey tunnel response: %q", string(body2))
+	}
+
+	// 3. Unauthorized client is rejected by server ACL.
+	intruderConn, err := NewConnector(ConnectConfig{
+		Identity:   intruderID,
+		RemoteAddr: exposer.ListenAddr(),
+		Peer:       srvID.ADNLID.Hex(),
+		ListenAddr: "127.0.0.1:0",
+	})
+	if err != nil {
+		t.Fatalf("NewConnector(intruder): %v", err)
+	}
+	if err := intruderConn.VerifyConnection(ctx); err == nil {
+		t.Fatalf("expected unauthorized intruder to be rejected by expose ACL")
+	}
+
+	// 4. Client with mismatched --peer rejects the server.
+	wrongPinConn, err := NewConnector(ConnectConfig{
+		Identity:   clientID,
+		RemoteAddr: exposer.ListenAddr(),
+		Peer:       wrongPeerID.ADNLID.Hex(),
+		ListenAddr: "127.0.0.1:0",
+	})
+	if err != nil {
+		t.Fatalf("NewConnector(wrong pin): %v", err)
+	}
+	if err := wrongPinConn.VerifyConnection(ctx); err == nil {
+		t.Fatalf("expected client to reject server whose identity does not match --peer")
+	}
+
+	// 5. Revoking client mid-session severs active sessions and blocks new requests.
+	staticACL.RevokePeer(clientID.ADNLID)
+	if err := exposer.EnforceACLNow(ctx); err != nil {
+		t.Fatalf("EnforceACLNow: %v", err)
+	}
+	if err := connByADNL.VerifyConnection(ctx); err == nil {
+		// Session might still be closing; dial fresh connector to verify rejection.
+		freshConn, _ := NewConnector(ConnectConfig{
+			Identity:   clientID,
+			RemoteAddr: exposer.ListenAddr(),
+			Peer:       srvID.ADNLID.Hex(),
+			ListenAddr: "127.0.0.1:0",
+		})
+		if err := freshConn.VerifyConnection(ctx); err == nil {
+			t.Fatalf("expected revoked client to be rejected")
+		}
+	}
+}
+
+func TestExposeAndConnectHybridPQC(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen echo: %v", err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	srvID, _ := identity.Generate()
+	cliID, _ := identity.Generate()
+	staticACL := acl.NewStaticACL(acl.WithPeers(&types.PeerInfo{
+		ADNLID: cliID.ADNLID,
+		Roles:  types.RoleMember,
+	}))
+
+	exposer, err := NewExposer(ExposeConfig{
+		Identity:   srvID,
+		TargetAddr: ln.Addr().String(),
+		ListenAddr: "127.0.0.1:0",
+		ACL:        staticACL,
+		EnablePQC:  true,
+	})
+	if err != nil {
+		t.Fatalf("NewExposer(pqc): %v", err)
+	}
+	if err := exposer.Start(ctx); err != nil {
+		t.Fatalf("Exposer(pqc).Start: %v", err)
+	}
+	defer func() { _ = exposer.Close() }()
+
+	// Classical client must fail against PQC-only exposer.
+	classicConn, err := NewConnector(ConnectConfig{
+		Identity:         cliID,
+		RemoteAddr:       exposer.ListenAddr(),
+		Peer:             srvID.ADNLID.Hex(),
+		ListenAddr:       "127.0.0.1:0",
+		EnablePQC:        false,
+		HandshakeTimeout: 2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewConnector(classic): %v", err)
+	}
+	if err := classicConn.VerifyConnection(ctx); err == nil {
+		t.Fatalf("expected classical client to fail against --pqc exposer")
+	}
+
+	// PQC client succeeds end-to-end.
+	pqcConn, err := NewConnector(ConnectConfig{
+		Identity:   cliID,
+		RemoteAddr: exposer.ListenAddr(),
+		Peer:       srvID.ADNLID.Hex(),
+		ListenAddr: "127.0.0.1:0",
+		EnablePQC:  true,
+	})
+	if err != nil {
+		t.Fatalf("NewConnector(pqc): %v", err)
+	}
+	if err := pqcConn.Start(ctx); err != nil {
+		t.Fatalf("Connector(pqc).Start: %v", err)
+	}
+	defer func() { _ = pqcConn.Close() }()
+
+	c, err := net.DialTimeout("tcp", pqcConn.ListenAddr(), 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial local pqc tunnel: %v", err)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+
+	want := "hybrid-ml-kem-768-tunnel-ok"
+	if _, err := c.Write([]byte(want)); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	buf := make([]byte, len(want))
+	if _, err := io.ReadFull(c, buf); err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if string(buf) != want {
+		t.Fatalf("echo = %q, want %q", string(buf), want)
+	}
+}
+
+type mockBlindedTONGetter struct {
+	mu      sync.Mutex
+	allowed map[string]bool
+}
+
+func (m *mockBlindedTONGetter) CurrentMasterchainInfo(ctx context.Context) (*ton.BlockIDExt, error) {
+	return &ton.BlockIDExt{Workchain: -1, SeqNo: 100}, nil
+}
+
+func (m *mockBlindedTONGetter) RunGetMethod(ctx context.Context, blockInfo *ton.BlockIDExt, addr *address.Address, method string, params ...interface{}) (*ton.ExecutionResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	key := params[0].(*big.Int).String()
+	ok := m.allowed[key]
+	switch method {
+	case acl.GetterGetPeer:
+		if !ok {
+			return ton.NewExecutionResult([]any{
+				big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0),
+			}), nil
+		}
+		return ton.NewExecutionResult([]any{
+			big.NewInt(-1), big.NewInt(0), big.NewInt(0), big.NewInt(int64(types.RoleMember)), big.NewInt(0), big.NewInt(0),
+		}), nil
+	case acl.GetterIsAuthorized:
+		if ok {
+			return ton.NewExecutionResult([]any{big.NewInt(-1)}), nil
+		}
+		return ton.NewExecutionResult([]any{big.NewInt(0)}), nil
+	default:
+		return nil, fmt.Errorf("unexpected method %s", method)
+	}
+}
+
+func TestExposeAndConnectWithBlindedTONContractACL(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("blinded-ok"))
+	}))
+	defer backend.Close()
+	targetAddr := strings.TrimPrefix(backend.URL, "http://")
+
+	srvID, _ := identity.Generate()
+	cliID, _ := identity.Generate()
+	intruderID, _ := identity.Generate()
+	salt := []byte("super-secret-mesh-salt")
+
+	blindedCli := acl.BlindADNLID(cliID.ADNLID, salt)
+	mockGetter := &mockBlindedTONGetter{
+		allowed: map[string]bool{
+			blindedCli.Uint256BigInt().String(): true,
+		},
+	}
+
+	contractACL, err := acl.NewTONContractACL(acl.TONContractACLConfig{
+		ContractAddress: address.NewAddress(0, 0, make([]byte, 32)),
+		Client:          mockGetter,
+		BlindSalt:       salt,
+	})
+	if err != nil {
+		t.Fatalf("NewTONContractACL: %v", err)
+	}
+
+	exposer, err := NewExposer(ExposeConfig{
+		Identity:   srvID,
+		TargetAddr: targetAddr,
+		ListenAddr: "127.0.0.1:0",
+		ACL:        contractACL,
+	})
+	if err != nil {
+		t.Fatalf("NewExposer: %v", err)
+	}
+	if err := exposer.Start(ctx); err != nil {
+		t.Fatalf("Exposer.Start: %v", err)
+	}
+	defer func() { _ = exposer.Close() }()
+
+	cliConn, err := NewConnector(ConnectConfig{
+		Identity:   cliID,
+		RemoteAddr: exposer.ListenAddr(),
+		Peer:       srvID.ADNLID.Hex(),
+		ListenAddr: "127.0.0.1:0",
+	})
+	if err != nil {
+		t.Fatalf("NewConnector: %v", err)
+	}
+	if err := cliConn.Start(ctx); err != nil {
+		t.Fatalf("Connector.Start: %v", err)
+	}
+	defer func() { _ = cliConn.Close() }()
+
+	resp, err := (&http.Client{Timeout: 3 * time.Second}).Get("http://" + cliConn.ListenAddr())
+	if err != nil {
+		t.Fatalf("GET via blinded ACL tunnel: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if string(body) != "blinded-ok" {
+		t.Fatalf("got %q, want blinded-ok", string(body))
+	}
+
+	intruderConn, _ := NewConnector(ConnectConfig{
+		Identity:   intruderID,
+		RemoteAddr: exposer.ListenAddr(),
+		Peer:       srvID.ADNLID.Hex(),
+		ListenAddr: "127.0.0.1:0",
+	})
+	if err := intruderConn.VerifyConnection(ctx); err == nil {
+		t.Fatalf("expected intruder rejected by blinded on-chain ACL")
+	}
+}

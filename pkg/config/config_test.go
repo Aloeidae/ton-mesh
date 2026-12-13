@@ -251,3 +251,32 @@ func TestResolveTONGlobalConfig(t *testing.T) {
 		t.Fatalf("local file -> (%q, %v)", url, isFile)
 	}
 }
+
+func TestConfigBlindSaltRoundTripAndPrecedence(t *testing.T) {
+	cfg := DefaultConfig("n1.mesh.ton", "mesh.ton")
+	if len(cfg.EffectiveBlindSalt()) != 0 {
+		t.Fatalf("expected empty default blind salt")
+	}
+
+	cfg.MeshSalt = "top-level-salt"
+	if got := string(cfg.EffectiveBlindSalt()); got != "top-level-salt" {
+		t.Fatalf("EffectiveBlindSalt() = %q, want top-level-salt", got)
+	}
+
+	cfg.ACL.BlindSalt = "acl-specific-salt"
+	if got := string(cfg.EffectiveBlindSalt()); got != "acl-specific-salt" {
+		t.Fatalf("EffectiveBlindSalt() = %q, want acl-specific-salt", got)
+	}
+
+	path := filepath.Join(t.TempDir(), "blind.yaml")
+	if err := Save(path, cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.ACL.BlindSalt != "acl-specific-salt" || loaded.MeshSalt != "top-level-salt" {
+		t.Fatalf("salt fields did not round-trip: acl=%q mesh=%q", loaded.ACL.BlindSalt, loaded.MeshSalt)
+	}
+}
