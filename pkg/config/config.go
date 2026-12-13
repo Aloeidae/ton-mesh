@@ -69,6 +69,14 @@ type DiscoveryConfig struct {
 	TTLSeconds              int    `yaml:"ttl_seconds,omitempty" json:"ttl_seconds,omitempty"`
 }
 
+type TUNConfig struct {
+	Enabled       bool   `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	Name          string `yaml:"name,omitempty" json:"name,omitempty"`
+	MTU           int    `yaml:"mtu,omitempty" json:"mtu,omitempty"`
+	SubnetCIDR    string `yaml:"subnet_cidr,omitempty" json:"subnet_cidr,omitempty"`
+	AutoConfigure bool   `yaml:"auto_configure,omitempty" json:"auto_configure,omitempty"`
+}
+
 type Config struct {
 	MeshName            string                 `yaml:"mesh_name" json:"mesh_name"`
 	MeshID              string                 `yaml:"mesh_id,omitempty" json:"mesh_id,omitempty"`
@@ -84,6 +92,7 @@ type Config struct {
 	DNSUpstream         string                 `yaml:"dns_upstream,omitempty" json:"dns_upstream,omitempty"`
 	ACL                 ACLConfig              `yaml:"acl" json:"acl"`
 	Discovery           DiscoveryConfig        `yaml:"discovery" json:"discovery"`
+	TUN                 TUNConfig              `yaml:"tun,omitempty" json:"tun,omitempty"`
 	Relays              []string               `yaml:"relays,omitempty" json:"relays,omitempty"`
 	Forwards            []types.ServiceForward `yaml:"forwards,omitempty" json:"forwards,omitempty"`
 	AllowedLocalTargets []string               `yaml:"allowed_local_targets,omitempty" json:"allowed_local_targets,omitempty"`
@@ -306,6 +315,16 @@ func (c *Config) Validate() error {
 		if strings.TrimSpace(fwd.TargetAddr) == "" {
 			return fmt.Errorf("forwards[%d].target_addr must not be empty", i)
 		}
+	}
+
+	if cidr := strings.TrimSpace(c.TUN.SubnetCIDR); cidr != "" {
+		pfx, err := netip.ParsePrefix(cidr)
+		if err != nil || !pfx.Addr().Is4() {
+			return fmt.Errorf("tun.subnet_cidr %q must be a valid IPv4 CIDR", c.TUN.SubnetCIDR)
+		}
+	}
+	if c.TUN.MTU != 0 && (c.TUN.MTU < 576 || c.TUN.MTU > 65535) {
+		return fmt.Errorf("tun.mtu %d out of range (want 576..65535)", c.TUN.MTU)
 	}
 
 	return nil

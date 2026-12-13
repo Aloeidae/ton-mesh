@@ -649,6 +649,14 @@ func cmdStatus(args []string, stdout, stderr io.Writer) error {
 	fmt.Fprintf(stdout, "  DNS Addr:        %s\n", fallbackNone(st.DNSAddr, "disabled"))
 	fmt.Fprintf(stdout, "  Connected Peers: %d\n", st.ConnectedPeers)
 	fmt.Fprintf(stdout, "  Known Peers:     %d\n", st.KnownPeers)
+	if st.RelayPool != nil {
+		fmt.Fprintf(stdout, "  Active Relay:    %s (%d/%d healthy, %d failovers)\n",
+			fallbackNone(st.RelayPool.ActiveRelay, "none"),
+			st.RelayPool.HealthyCount,
+			st.RelayPool.TotalCount,
+			st.RelayPool.FailoverCount,
+		)
+	}
 	fmt.Fprintf(stdout, "  Uptime:          %s\n", (time.Duration(st.UptimeSeconds * float64(time.Second))).Truncate(time.Second))
 	return nil
 }

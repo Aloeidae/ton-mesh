@@ -3,8 +3,10 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,6 +14,7 @@ import (
 	"github.com/Aloeidae/ton-mesh/pkg/config"
 	"github.com/Aloeidae/ton-mesh/pkg/discovery"
 	"github.com/Aloeidae/ton-mesh/pkg/identity"
+	"github.com/Aloeidae/ton-mesh/pkg/relay"
 	"github.com/Aloeidae/ton-mesh/pkg/tun"
 	"github.com/Aloeidae/ton-mesh/pkg/types"
 )
@@ -305,5 +308,189 @@ func TestDaemonQUICTransport(t *testing.T) {
 	rtt, err := dA.Transport().Ping(ctx, idB.ADNLID)
 	if err != nil || rtt <= 0 {
 		t.Fatalf("daemon QUIC ping failed: rtt=%v err=%v", rtt, err)
+	}
+}
+
+func TestDaemonTUNAutoConfigureHook(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	id, _ := identity.Generate()
+	memDisc := discovery.NewMemoryDiscovery()
+	openACL := acl.NewStaticACL(acl.WithOpenMode(true))
+
+	// Default auto_configure=false must not invoke the configurator.
+	called := false
+	dOff, err := New(&config.Config{
+		MeshName:   "tun.ton",
+		NodeName:   "off.tun.ton",
+		ListenAddr: "127.0.0.1:0",
+	},
+		WithIdentity(id),
+		WithACLProvider(openACL),
+		WithDiscoveryProvider(memDisc),
+		WithTUNDevice(tun.NewMemoryDevice("ton0", 1420)),
+		WithTUNConfigurator(func(_ tun.InterfaceConfig) error {
+			called = true
+			return nil
+		}),
+	)
+	if err != nil {
+		t.Fatalf("New dOff: %v", err)
+	}
+	if err := dOff.Start(ctx); err != nil {
+		t.Fatalf("Start dOff: %v", err)
+	}
+	_ = dOff.Close()
+	if called {
+		t.Fatal("expected TUN configurator not to run when tun.auto_configure is false")
+	}
+
+	// auto_configure=true must invoke the configurator with the device name, mesh IP, CIDR, and MTU.
+	var gotCfg tun.InterfaceConfig
+	dOn, err := New(&config.Config{
+		MeshName:   "tun.ton",
+		NodeName:   "on.tun.ton",
+		ListenAddr: "127.0.0.1:0",
+		TUN: config.TUNConfig{
+			SubnetCIDR:    "10.69.0.0/16",
+			AutoConfigure: true,
+		},
+	},
+		WithIdentity(id),
+		WithACLProvider(openACL),
+		WithDiscoveryProvider(memDisc),
+		WithTUNDevice(tun.NewMemoryDevice("ton9", 1380)),
+		WithTUNConfigurator(func(cfg tun.InterfaceConfig) error {
+			called = true
+			gotCfg = cfg
+			return nil
+		}),
+	)
+	if err != nil {
+		t.Fatalf("New dOn: %v", err)
+	}
+	if err := dOn.Start(ctx); err != nil {
+		t.Fatalf("Start dOn: %v", err)
+	}
+	defer func() { _ = dOn.Close() }()
+
+	if !called {
+		t.Fatal("expected TUN configurator to run when tun.auto_configure is true")
+	}
+	if gotCfg.Name != "ton9" || gotCfg.LocalIP != id.MeshIP.String() || gotCfg.SubnetCIDR != "10.69.0.0/16" || gotCfg.MTU != 1380 {
+		t.Fatalf("unexpected InterfaceConfig passed to configurator: %+v", gotCfg)
+	}
+}
+
+func TestDaemonMultiRelayFailoverAndMetrics(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	srv1 := relay.NewServer("127.0.0.1:0")
+	if err := srv1.Start(ctx); err != nil {
+		t.Fatalf("start relay 1: %v", err)
+	}
+	defer func() { _ = srv1.Close() }()
+
+	srv2 := relay.NewServer("127.0.0.1:0")
+	if err := srv2.Start(ctx); err != nil {
+		t.Fatalf("start relay 2: %v", err)
+	}
+	defer func() { _ = srv2.Close() }()
+
+	idA, _ := identity.Generate()
+	idB, _ := identity.Generate()
+	memDisc := discovery.NewMemoryDiscovery()
+	openACL := acl.NewStaticACL(acl.WithOpenMode(true))
+	relays := []string{srv1.Addr(), srv2.Addr()}
+
+	dA, err := New(&config.Config{
+		MeshName:    "failover.ton",
+		NodeName:    "alpha.failover.ton",
+		ListenAddr:  "",
+		ControlAddr: "127.0.0.1:0",
+		Relays:      relays,
+	},
+		WithIdentity(idA),
+		WithACLProvider(openACL),
+		WithDiscoveryProvider(memDisc),
+		WithDiscoverInterval(50*time.Millisecond),
+		WithRelayProbeInterval(75*time.Millisecond),
+	)
+	if err != nil {
+		t.Fatalf("New dA: %v", err)
+	}
+	defer func() { _ = dA.Close() }()
+
+	dB, err := New(&config.Config{
+		MeshName:   "failover.ton",
+		NodeName:   "beta.failover.ton",
+		ListenAddr: "",
+		Relays:     relays,
+	},
+		WithIdentity(idB),
+		WithACLProvider(openACL),
+		WithDiscoveryProvider(memDisc),
+		WithDiscoverInterval(50*time.Millisecond),
+		WithRelayProbeInterval(75*time.Millisecond),
+	)
+	if err != nil {
+		t.Fatalf("New dB: %v", err)
+	}
+	defer func() { _ = dB.Close() }()
+
+	if err := dA.Start(ctx); err != nil {
+		t.Fatalf("Start dA: %v", err)
+	}
+	if err := dB.Start(ctx); err != nil {
+		t.Fatalf("Start dB: %v", err)
+	}
+	_ = dA.DiscoverNow(ctx)
+
+	if _, err := dA.Transport().Ping(ctx, idB.ADNLID); err != nil {
+		t.Fatalf("initial relayed ping via relay 1 failed: %v", err)
+	}
+
+	stBefore := dA.Status()
+	if stBefore.RelayPool == nil || stBefore.RelayPool.ActiveRelay != srv1.Addr() || stBefore.RelayPool.TotalCount != 2 {
+		t.Fatalf("unexpected initial relay pool status: %+v", stBefore.RelayPool)
+	}
+
+	// Kill relay 1 mid-run and wait for both daemons to fail over to relay 2.
+	_ = srv1.Close()
+
+	deadline := time.Now().Add(6 * time.Second)
+	for time.Now().Before(deadline) {
+		if dA.RelayPool().ActiveRelay() == srv2.Addr() && dB.RelayPool().ActiveRelay() == srv2.Addr() {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if dA.RelayPool().ActiveRelay() != srv2.Addr() || dB.RelayPool().ActiveRelay() != srv2.Addr() {
+		t.Fatalf("daemons did not fail over to relay 2: A=%q B=%q want=%q",
+			dA.RelayPool().ActiveRelay(), dB.RelayPool().ActiveRelay(), srv2.Addr())
+	}
+
+	if _, err := dA.Transport().Ping(ctx, idB.ADNLID); err != nil {
+		t.Fatalf("post-failover ping via relay 2 failed: %v", err)
+	}
+
+	resp, err := http.Get("http://" + dA.ControlAddr() + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	metricsText := string(body)
+	for _, wantMetric := range []string{
+		"ton_mesh_relays_healthy 1",
+		"ton_mesh_relays_total 2",
+		"ton_mesh_relay_failovers_total 1",
+		"ton_mesh_relay_active{addr=\"" + srv2.Addr() + "\"} 1",
+	} {
+		if !strings.Contains(metricsText, wantMetric) {
+			t.Fatalf("expected metric %q in /metrics output:\n%s", wantMetric, metricsText)
+		}
 	}
 }

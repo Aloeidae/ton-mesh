@@ -24,12 +24,13 @@ type Client struct {
 	priv      ed25519.PrivateKey
 	localID   types.ADNLID
 
-	mu         sync.Mutex
-	ctrlConn   net.Conn
-	closed     bool
-	done       chan struct{}
-	incomingCh chan incomingSession
-	wg         sync.WaitGroup
+	mu           sync.Mutex
+	ctrlConn     net.Conn
+	onDisconnect func()
+	closed       bool
+	done         chan struct{}
+	incomingCh   chan incomingSession
+	wg           sync.WaitGroup
 }
 
 func NewClient(relayAddr string, priv ed25519.PrivateKey, localID types.ADNLID) *Client {
@@ -44,6 +45,18 @@ func NewClient(relayAddr string, priv ed25519.PrivateKey, localID types.ADNLID) 
 
 func (c *Client) RelayAddr() string {
 	return c.relayAddr
+}
+
+func (c *Client) SetOnDisconnect(fn func()) {
+	c.mu.Lock()
+	c.onDisconnect = fn
+	c.mu.Unlock()
+}
+
+func (c *Client) Connected() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return !c.closed && c.ctrlConn != nil
 }
 
 func (c *Client) Register(ctx context.Context) error {
@@ -134,6 +147,17 @@ func (c *Client) Register(ctx context.Context) error {
 func (c *Client) controlLoop(conn net.Conn) {
 	defer func() {
 		_ = conn.Close()
+		c.mu.Lock()
+		isCurrent := c.ctrlConn == conn
+		if isCurrent {
+			c.ctrlConn = nil
+		}
+		closed := c.closed
+		cb := c.onDisconnect
+		c.mu.Unlock()
+		if isCurrent && !closed && cb != nil {
+			cb()
+		}
 	}()
 
 	var hdr [1]byte

@@ -19,6 +19,8 @@ const (
 	MsgIncoming   byte = 0x05
 	MsgAccept     byte = 0x06
 	MsgBridged    byte = 0x07
+	MsgPing       byte = 0x08
+	MsgPong       byte = 0x09
 )
 
 const (

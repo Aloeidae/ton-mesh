@@ -1,0 +1,26 @@
+[Unit]
+Description=ton-mesh P2P Overlay Node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tonmesh
+Group=tonmesh
+WorkingDirectory=/var/lib/ton-mesh
+ExecStart=/usr/local/bin/ton-mesh up --config /etc/ton-mesh/ton-mesh.yaml
+Restart=on-failure
+RestartSec=5s
+
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/ton-mesh
+ReadOnlyPaths=/etc/ton-mesh
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

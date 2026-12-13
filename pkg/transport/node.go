@@ -51,6 +51,7 @@ type NodeConfig struct {
 	ACL                types.ACLProvider
 	Discovery          types.DiscoveryProvider
 	RelayAddrs         []string
+	RelayPool          *relay.RelayPool
 	AllowedTargetCheck func(addr string) bool
 	TargetResolver     func(serviceAddr string) (string, error)
 	PacketHandler      func(from types.ADNLID, pkt []byte)
@@ -113,6 +114,7 @@ type Node struct {
 	cancel       context.CancelFunc
 	ln           net.Listener
 	quicLn       *QUICListener
+	relayPool    *relay.RelayPool
 	relayClients map[string]*relay.Client
 	sessions     map[types.ADNLID]*peerSession
 	dialLocks    map[types.ADNLID]*sync.Mutex
@@ -218,39 +220,64 @@ func (n *Node) Start(ctx context.Context) error {
 	}
 
 	// Register relays synchronously so the node is reachable when Start returns.
-	clients := make(map[string]*relay.Client, len(n.cfg.RelayAddrs))
-	for _, rAddr := range n.cfg.RelayAddrs {
-		rAddr = strings.TrimSpace(rAddr)
-		if rAddr == "" {
-			continue
-		}
-		if _, dup := clients[rAddr]; dup {
-			continue
-		}
-		rc := relay.NewClient(rAddr, n.cfg.PrivateKey, n.localID)
-		if err := rc.Register(nodeCtx); err != nil {
-			for _, c := range clients {
-				_ = c.Close()
+	var (
+		pool    *relay.RelayPool
+		clients map[string]*relay.Client
+	)
+	if n.cfg.RelayPool != nil {
+		pool = n.cfg.RelayPool
+		if !pool.Started() {
+			if err := pool.Start(nodeCtx); err != nil {
+				if ln != nil {
+					_ = ln.Close()
+				}
+				if quicLn != nil {
+					closeCtx, closeCancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+					_ = quicLn.Close(closeCtx)
+					closeCancel()
+				}
+				cancel()
+				n.mu.Unlock()
+				return fmt.Errorf("transport: start relay pool: %w", err)
 			}
-			if ln != nil {
-				_ = ln.Close()
-			}
-			if quicLn != nil {
-				closeCtx, closeCancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
-				_ = quicLn.Close(closeCtx)
-				closeCancel()
-			}
-			cancel()
-			n.mu.Unlock()
-			return fmt.Errorf("transport: register with relay %s: %w", rAddr, err)
 		}
-		clients[rAddr] = rc
+		clients = make(map[string]*relay.Client)
+	} else {
+		clients = make(map[string]*relay.Client, len(n.cfg.RelayAddrs))
+		for _, rAddr := range n.cfg.RelayAddrs {
+			rAddr = strings.TrimSpace(rAddr)
+			if rAddr == "" {
+				continue
+			}
+			if _, dup := clients[rAddr]; dup {
+				continue
+			}
+			rc := relay.NewClient(rAddr, n.cfg.PrivateKey, n.localID)
+			if err := rc.Register(nodeCtx); err != nil {
+				for _, c := range clients {
+					_ = c.Close()
+				}
+				if ln != nil {
+					_ = ln.Close()
+				}
+				if quicLn != nil {
+					closeCtx, closeCancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+					_ = quicLn.Close(closeCtx)
+					closeCancel()
+				}
+				cancel()
+				n.mu.Unlock()
+				return fmt.Errorf("transport: register with relay %s: %w", rAddr, err)
+			}
+			clients[rAddr] = rc
+		}
 	}
 
 	n.ctx = nodeCtx
 	n.cancel = cancel
 	n.ln = ln
 	n.quicLn = quicLn
+	n.relayPool = pool
 	n.relayClients = clients
 	n.started = true
 	n.mu.Unlock()
@@ -278,6 +305,14 @@ func (n *Node) Start(ctx context.Context) error {
 		}()
 	}
 
+	if pool != nil {
+		n.wg.Add(1)
+		go func(p *relay.RelayPool) {
+			defer n.wg.Done()
+			n.acceptRelayPoolLoop(nodeCtx, p)
+		}(pool)
+	}
+
 	for rAddr, rc := range clients {
 		n.wg.Add(1)
 		go func(addr string, c *relay.Client) {
@@ -298,6 +333,8 @@ func (n *Node) Close() error {
 	n.closed = true
 	ln := n.ln
 	quicLn := n.quicLn
+	pool := n.relayPool
+	n.relayPool = nil
 	cancel := n.cancel
 
 	relays := make([]*relay.Client, 0, len(n.relayClients))
@@ -333,6 +370,9 @@ func (n *Node) Close() error {
 	}
 	for _, rc := range relays {
 		_ = rc.Close()
+	}
+	if pool != nil {
+		_ = pool.Close()
 	}
 	return err
 }
@@ -388,6 +428,20 @@ func (n *Node) acceptRelayLoop(ctx context.Context, relayAddr string, rc *relay.
 			defer n.wg.Done()
 			n.handleInboundConn(ctx, c, "relay://"+relayAddr, true)
 		}(conn)
+	}
+}
+
+func (n *Node) acceptRelayPoolLoop(ctx context.Context, pool *relay.RelayPool) {
+	for {
+		conn, _, relayAddr, err := pool.Accept()
+		if err != nil {
+			return
+		}
+		n.wg.Add(1)
+		go func(c net.Conn, rAddr string) {
+			defer n.wg.Done()
+			n.handleInboundConn(ctx, c, "relay://"+rAddr, true)
+		}(conn, relayAddr)
 	}
 }
 
@@ -820,6 +874,15 @@ func (n *Node) resolveTargetRoutes(
 		}
 	}
 
+	n.mu.Lock()
+	pool := n.relayPool
+	n.mu.Unlock()
+	if pool != nil {
+		for _, r := range pool.HealthyRelays() {
+			addRelay(r)
+		}
+	}
+
 	if n.cfg.Discovery != nil {
 		if rec, err := n.cfg.Discovery.Lookup(ctx, n.cfg.MeshID, target); err == nil && rec != nil {
 			if rec.Name != "" {
@@ -860,9 +923,13 @@ func (n *Node) resolveTargetRoutes(
 
 func (n *Node) dialViaRelay(ctx context.Context, relayAddr string, target types.ADNLID) (net.Conn, error) {
 	n.mu.Lock()
+	pool := n.relayPool
 	rc := n.relayClients[relayAddr]
 	n.mu.Unlock()
 
+	if pool != nil {
+		return pool.DialVia(ctx, relayAddr, target)
+	}
 	if rc != nil {
 		return rc.DialPeer(ctx, target)
 	}
@@ -946,11 +1013,28 @@ func OpenTCPForwardStream(ctx context.Context, sess *yamux.Session, serviceAddr 
 }
 
 func (n *Node) Ping(ctx context.Context, target types.ADNLID) (time.Duration, error) {
-	sess, err := n.getOrDialSession(ctx, target)
-	if err != nil {
-		return 0, err
-	}
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		sess, err := n.getOrDialSession(ctx, target)
+		if err != nil {
+			return 0, err
+		}
 
+		rtt, err := pingOnSession(ctx, sess)
+		if err == nil {
+			return rtt, nil
+		}
+		lastErr = err
+		if !sess.yamux.IsClosed() || ctx.Err() != nil {
+			return 0, err
+		}
+		n.removeSession(sess)
+		sess.close()
+	}
+	return 0, lastErr
+}
+
+func pingOnSession(ctx context.Context, sess *peerSession) (time.Duration, error) {
 	stream, err := sess.yamux.Open()
 	if err != nil {
 		return 0, fmt.Errorf("transport: open ping stream: %w", err)

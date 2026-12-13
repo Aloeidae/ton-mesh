@@ -344,3 +344,41 @@ func TestConfigTransportAndNFTBindings(t *testing.T) {
 		t.Fatalf("expected error when nft_owner is set without nft_item")
 	}
 }
+
+func TestConfigTUNSettingsAndValidation(t *testing.T) {
+	cfg := DefaultConfig("n1.mesh.ton", "mesh.ton")
+	if cfg.TUN.AutoConfigure || cfg.TUN.Enabled {
+		t.Fatalf("expected TUN disabled and auto_configure=false by default: %+v", cfg.TUN)
+	}
+
+	cfg.TUN = TUNConfig{
+		Enabled:       true,
+		Name:          "ton0",
+		MTU:           1420,
+		SubnetCIDR:    "10.69.0.0/16",
+		AutoConfigure: true,
+	}
+	path := filepath.Join(t.TempDir(), "tun.yaml")
+	if err := Save(path, cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if !loaded.TUN.Enabled || !loaded.TUN.AutoConfigure || loaded.TUN.Name != "ton0" || loaded.TUN.MTU != 1420 || loaded.TUN.SubnetCIDR != "10.69.0.0/16" {
+		t.Fatalf("TUN config did not round-trip: %+v", loaded.TUN)
+	}
+
+	badCIDR := DefaultConfig("n1.mesh.ton", "mesh.ton")
+	badCIDR.TUN.SubnetCIDR = "not-cidr"
+	if err := badCIDR.Validate(); err == nil {
+		t.Fatal("expected error for invalid tun.subnet_cidr")
+	}
+
+	badMTU := DefaultConfig("n1.mesh.ton", "mesh.ton")
+	badMTU.TUN.MTU = 128
+	if err := badMTU.Validate(); err == nil {
+		t.Fatal("expected error for invalid tun.mtu")
+	}
+}

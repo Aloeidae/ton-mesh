@@ -186,6 +186,36 @@ func (d *Daemon) handleMetrics(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(&b, "ton_mesh_peer_bytes_rx{adnl_id=%q,name=%q} %d\n", p.ADNLID, p.Name, p.BytesRx)
 		fmt.Fprintf(&b, "ton_mesh_peer_rtt_ms{adnl_id=%q,name=%q} %.3f\n", p.ADNLID, p.Name, p.RTTMs)
 	}
+	if st.RelayPool != nil {
+		b.WriteString("# HELP ton_mesh_relays_healthy Number of healthy configured relays.\n")
+		b.WriteString("# TYPE ton_mesh_relays_healthy gauge\n")
+		fmt.Fprintf(&b, "ton_mesh_relays_healthy %d\n", st.RelayPool.HealthyCount)
+		b.WriteString("# HELP ton_mesh_relays_total Total configured relays.\n")
+		b.WriteString("# TYPE ton_mesh_relays_total gauge\n")
+		fmt.Fprintf(&b, "ton_mesh_relays_total %d\n", st.RelayPool.TotalCount)
+		b.WriteString("# HELP ton_mesh_relay_failovers_total Total automatic relay failovers.\n")
+		b.WriteString("# TYPE ton_mesh_relay_failovers_total counter\n")
+		fmt.Fprintf(&b, "ton_mesh_relay_failovers_total %d\n", st.RelayPool.FailoverCount)
+		b.WriteString("# HELP ton_mesh_relay_healthy Relay health status (1=healthy, 0=unhealthy).\n")
+		b.WriteString("# TYPE ton_mesh_relay_healthy gauge\n")
+		b.WriteString("# HELP ton_mesh_relay_active Active relay indicator (1=active, 0=standby).\n")
+		b.WriteString("# TYPE ton_mesh_relay_active gauge\n")
+		b.WriteString("# HELP ton_mesh_relay_rtt_ms Last measured relay probe RTT in milliseconds.\n")
+		b.WriteString("# TYPE ton_mesh_relay_rtt_ms gauge\n")
+		for _, r := range st.RelayPool.Relays {
+			hVal := 0
+			if r.Healthy {
+				hVal = 1
+			}
+			aVal := 0
+			if r.Active {
+				aVal = 1
+			}
+			fmt.Fprintf(&b, "ton_mesh_relay_healthy{addr=%q} %d\n", r.Addr, hVal)
+			fmt.Fprintf(&b, "ton_mesh_relay_active{addr=%q} %d\n", r.Addr, aVal)
+			fmt.Fprintf(&b, "ton_mesh_relay_rtt_ms{addr=%q} %.3f\n", r.Addr, r.RTTMs)
+		}
+	}
 
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 	w.WriteHeader(http.StatusOK)

@@ -1,0 +1,7 @@
+.git
+assets
+bin
+contracts/node_modules
+contracts/build
+*.key
+*.tmp

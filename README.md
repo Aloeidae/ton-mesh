@@ -6,7 +6,7 @@ Peer-to-peer encrypted overlay network and zero-trust tunnel built on TON.
 
 Node identity, discovery, naming, and access control run on TON (ADNL, Kademlia DHT, `.ton` DNS, and a Tolk smart contract) instead of a central coordination server.
 
-[Overview](#overview) | [Quick Start](#quick-start) | [Point-to-Point Tunnels](#point-to-point-tunnels-expose--connect) | [Blinded MeshACL Privacy](#privacy-preserving-blinded-meshacl) | [Configuration](#configuration) | [MeshACL Contract](#meshacl-contract) | [Architecture](docs/ARCHITECTURE.md) | [Protocol](docs/PROTOCOL.md)
+[Overview](#overview) | [Quick Start](#quick-start) | [Deployment (Docker & systemd)](#deployment-docker--systemd) | [Point-to-Point Tunnels](#point-to-point-tunnels-expose--connect) | [Blinded MeshACL Privacy](#privacy-preserving-blinded-meshacl) | [Configuration](#configuration) | [MeshACL Contract](#meshacl-contract) | [Architecture](docs/ARCHITECTURE.md) | [Protocol](docs/PROTOCOL.md)
 
 <p align="center">
   <a href="https://github.com/Aloeidae/ton-mesh/raw/main/assets/ton-mesh-explainer.mp4">
@@ -27,8 +27,8 @@ Traditional mesh VPNs rely on a central coordinator (SaaS or self-hosted) to dis
 - **Discovery**: Self-signed peer endpoint records published to TON DHT, with an HTTP/UDP bootstrap directory option for private or LAN meshes.
 - **Transport**: Mutual-authenticated X25519 + Ed25519 handshake (with optional hybrid ML-KEM-768 post-quantum mode via `--pqc`), ChaCha20-Poly1305 AEAD framing with monotonic nonces, and `yamux` stream multiplexing over TCP or QUIC (`--transport quic`).
 - **2-Command Tunnels**: Expose any local TCP service with `ton-mesh expose` and dial it with `ton-mesh connect`, reusing the full TCP/QUIC transport and ACL stack without writing a mesh config.
-- **NAT Traversal**: Optional zero-knowledge TCP relay (`ton-mesh relay`) that bridges peers behind symmetric NATs without seeing plaintext or session keys.
-- **Local Interfaces**: Built-in `.ton` / mesh UDP DNS responder, SOCKS5 proxy, TCP port forwarder, HTTP control API + `/metrics`, and L3 TUN router (in-memory + OS-native Linux `/dev/net/tun`, macOS `utun`, and Windows WinTun) with source-IP anti-spoofing.
+- **NAT Traversal**: Optional zero-knowledge TCP relay (`ton-mesh relay`) that bridges peers behind symmetric NATs without seeing plaintext or session keys, with multi-relay health probing, RTT tracking, exponential cooldown backoff, and automatic failover.
+- **Local Interfaces**: Built-in `.ton` / mesh UDP DNS responder, SOCKS5 proxy, TCP port forwarder, HTTP control API + `/metrics`, and L3 TUN router (in-memory + OS-native Linux `/dev/net/tun`, macOS `utun`, and Windows WinTun with optional `tun.auto_configure` IP/route setup) with source-IP anti-spoofing.
 
 ---
 
@@ -100,6 +100,42 @@ Useful for peers behind symmetric NATs or isolated LAN/CI networks:
 
 # Measure encrypted tunnel RTT by name, Mesh IP, or ADNL ID
 ./bin/ton-mesh ping db-1.myteam.ton
+```
+
+---
+
+## Deployment (Docker & systemd)
+
+### Docker & Docker Compose
+
+Build the multi-stage container image (Go 1.24 builder -> minimal Alpine runtime running as non-root `tonmesh`):
+
+```bash
+docker build -t ton-mesh:latest .
+```
+
+Start the bundled relay (`19445/tcp`) and bootstrap peer directory (`19446/tcp`):
+
+```bash
+docker compose up -d
+```
+
+To also run a mesh node daemon in Docker, place your `ton-mesh.yaml` in `./config/` and uncomment the `ton-mesh-node` service in [`docker-compose.yml`](docker-compose.yml). For native Linux TUN mode inside Docker, uncomment `cap_add: [NET_ADMIN]` and `devices: [/dev/net/tun:/dev/net/tun]`.
+
+### systemd (Linux)
+
+Hardened unit templates live in [`deploy/systemd/`](deploy/systemd/):
+
+- [`deploy/systemd/ton-mesh.service`](deploy/systemd/ton-mesh.service): mesh node daemon (`Restart=on-failure`, `AmbientCapabilities=CAP_NET_ADMIN`, `NoNewPrivileges=true`)
+- [`deploy/systemd/ton-mesh-relay.service`](deploy/systemd/ton-mesh-relay.service): standalone zero-knowledge relay (`Restart=on-failure`, `NoNewPrivileges=true`, zero Linux capabilities)
+
+```bash
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin tonmesh
+sudo install -d -o tonmesh -g tonmesh /etc/ton-mesh /var/lib/ton-mesh
+sudo install -m 0755 bin/ton-mesh /usr/local/bin/ton-mesh
+sudo install -m 0644 deploy/systemd/ton-mesh.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now ton-mesh.service
 ```
 
 ---
@@ -223,8 +259,16 @@ discovery:
   announce_interval_seconds: 30
   ttl_seconds: 300
 
+tun:
+  enabled: false # set true to open OS-native TUN (Linux /dev/net/tun, macOS utun, Windows WinTun)
+  name: ton0
+  mtu: 1420
+  subnet_cidr: 10.69.0.0/16
+  auto_configure: false # set true (with CAP_NET_ADMIN / root / Admin) to auto-assign IP, MTU, and subnet route
+
 relays:
-  - relay.example.com:19445
+  - relay-1.example.com:19445
+  - relay-2.example.com:19445
 
 forwards:
   - name: postgres
@@ -238,6 +282,10 @@ allowed_local_targets:
 ```
 
 > Setting `listen_addr: ""` runs a node in relay-only mode without opening an inbound port.
+>
+> **Multi-Relay Failover**: Listing multiple addresses under `relays:` enables automatic relay health probing, RTT measurement, cooldown backoff, and live failover without restarting the daemon. Relay pool health is reported in `GET /v1/status` (`relay_pool`), `ton-mesh status`, and Prometheus `/metrics` (`ton_mesh_relays_healthy`, `ton_mesh_relay_failovers_total`, `ton_mesh_relay_rtt_ms`).
+>
+> **Automatic TUN IP & Route Setup**: Setting `tun.auto_configure: true` runs OS interface setup after opening the TUN device (`ip addr`/`ip link`/`ip route` on Linux, `ifconfig`/`route` on macOS, `netsh` on Windows). It defaults to `false` so unprivileged runs stay safe.
 
 ---
 
@@ -276,6 +324,7 @@ Modes:
 ton-mesh/
 ├── cmd/ton-mesh/       # CLI (keygen, init, up, expose, connect, acl-hash, status, peers, ping, relay, bootstrap)
 ├── contracts/          # Tolk MeshACL contract, TS wrappers, deploy script, sandbox tests
+├── deploy/systemd/     # Hardened systemd service units for node daemon and relay
 ├── docs/               # Architecture overview and wire/ABI specification
 ├── pkg/
 │   ├── acl/            # TONContractACL (raw, blinded, TEP-62 NFT), StaticACL, CompositeACL
@@ -285,12 +334,14 @@ ton-mesh/
 │   ├── dns/            # TEP-81 .ton resolver and UDP DNS responder
 │   ├── identity/       # Ed25519 keys, ADNL ID, 10.69.0.0/16 IP, signed records
 │   ├── proxy/          # SOCKS5 proxy and TCP service forwarder
-│   ├── relay/          # Zero-knowledge TCP relay server and client
+│   ├── relay/          # Zero-knowledge TCP relay server, client, and health/failover pool
 │   ├── transport/      # X25519/Ed25519 + ML-KEM-768 PQC handshake, ChaCha20-Poly1305 AEAD, yamux, TCP & QUIC
-│   ├── tun/            # Virtual TUN interface, OS-native Linux /dev/net/tun, macOS utun, Windows WinTun, L3 router
+│   ├── tun/            # Virtual TUN interface, OS-native Linux/macOS/Windows adapters, auto-route helpers, L3 router
 │   ├── tunnel/         # Point-to-point expose/connect tunnel runtime
 │   └── types/          # Shared types and provider interfaces
-└── tests/integration/  # Multi-node direct, ACL revocation, and NAT-relayed E2E tests
+├── tests/integration/  # Multi-node direct, ACL revocation, and NAT-relayed E2E tests
+├── Dockerfile          # Multi-stage Go 1.24 -> Alpine non-root container image
+└── docker-compose.yml  # Ready-to-run relay + bootstrap stack (and node template)
 ```
 
 ---
@@ -335,6 +386,7 @@ cd contracts && npm test
 - [x] End-to-end QUIC transport wired into daemon, `expose`, and `connect` (`--transport quic`, `transport: quic`)
 - [x] OS-native macOS `utun` and Windows WinTun L3 adapters (pure Go, zero CGo)
 - [x] Automated cross-platform release workflow (`linux`, `darwin`, `windows` binaries + SHA-256 checksums)
+- [x] Multi-stage Docker / Docker Compose stack, hardened systemd units, OS TUN auto-configuration (`tun.auto_configure`), and automatic multi-relay health monitoring & failover
 
 ### Next
 - [ ] TON payment-channel incentivized relays

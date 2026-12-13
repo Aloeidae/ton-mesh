@@ -21,6 +21,7 @@ import (
 	"github.com/Aloeidae/ton-mesh/pkg/dns"
 	"github.com/Aloeidae/ton-mesh/pkg/identity"
 	"github.com/Aloeidae/ton-mesh/pkg/proxy"
+	"github.com/Aloeidae/ton-mesh/pkg/relay"
 	"github.com/Aloeidae/ton-mesh/pkg/transport"
 	"github.com/Aloeidae/ton-mesh/pkg/tun"
 	"github.com/Aloeidae/ton-mesh/pkg/types"
@@ -34,14 +35,16 @@ const (
 type Option func(*daemonOptions)
 
 type daemonOptions struct {
-	identity         *identity.Identity
-	aclProvider      types.ACLProvider
-	discovery        types.DiscoveryProvider
-	resolver         *dns.MeshResolver
-	tunDevice        tun.Device
-	logger           *log.Logger
-	discoverInterval time.Duration
-	enforceInterval  time.Duration
+	identity           *identity.Identity
+	aclProvider        types.ACLProvider
+	discovery          types.DiscoveryProvider
+	resolver           *dns.MeshResolver
+	tunDevice          tun.Device
+	configureTUN       func(tun.InterfaceConfig) error
+	logger             *log.Logger
+	discoverInterval   time.Duration
+	enforceInterval    time.Duration
+	relayProbeInterval time.Duration
 }
 
 func WithIdentity(id *identity.Identity) Option {
@@ -96,21 +99,36 @@ func WithACLEnforceInterval(d time.Duration) Option {
 	}
 }
 
+func WithRelayProbeInterval(d time.Duration) Option {
+	return func(o *daemonOptions) {
+		if d > 0 {
+			o.relayProbeInterval = d
+		}
+	}
+}
+
+func WithTUNConfigurator(fn func(tun.InterfaceConfig) error) Option {
+	return func(o *daemonOptions) {
+		o.configureTUN = fn
+	}
+}
+
 type Status struct {
-	ADNLID         string   `json:"adnl_id"`
-	MeshID         string   `json:"mesh_id"`
-	MeshIP         string   `json:"mesh_ip"`
-	NodeName       string   `json:"node_name"`
-	MeshName       string   `json:"mesh_name"`
-	Transport      string   `json:"transport,omitempty"`
-	ListenAddr     string   `json:"listen_addr"`
-	ControlAddr    string   `json:"control_addr"`
-	SOCKS5Addr     string   `json:"socks5_addr"`
-	DNSAddr        string   `json:"dns_addr"`
-	Relays         []string `json:"relays,omitempty"`
-	ConnectedPeers int      `json:"connected_peers"`
-	KnownPeers     int      `json:"known_peers"`
-	UptimeSeconds  float64  `json:"uptime_seconds"`
+	ADNLID         string           `json:"adnl_id"`
+	MeshID         string           `json:"mesh_id"`
+	MeshIP         string           `json:"mesh_ip"`
+	NodeName       string           `json:"node_name"`
+	MeshName       string           `json:"mesh_name"`
+	Transport      string           `json:"transport,omitempty"`
+	ListenAddr     string           `json:"listen_addr"`
+	ControlAddr    string           `json:"control_addr"`
+	SOCKS5Addr     string           `json:"socks5_addr"`
+	DNSAddr        string           `json:"dns_addr"`
+	Relays         []string         `json:"relays,omitempty"`
+	RelayPool      *relay.PoolStats `json:"relay_pool,omitempty"`
+	ConnectedPeers int              `json:"connected_peers"`
+	KnownPeers     int              `json:"known_peers"`
+	UptimeSeconds  float64          `json:"uptime_seconds"`
 }
 
 type PeerEntry struct {
@@ -139,21 +157,24 @@ type discoveredPeer struct {
 }
 
 type Daemon struct {
-	cfg      *config.Config
-	meshID   [32]byte
-	id       *identity.Identity
-	resolver *dns.MeshResolver
-	logger   *log.Logger
-	tunDev   tun.Device
+	cfg          *config.Config
+	meshID       [32]byte
+	id           *identity.Identity
+	resolver     *dns.MeshResolver
+	logger       *log.Logger
+	tunDev       tun.Device
+	configureTUN func(tun.InterfaceConfig) error
 
-	announceInterval time.Duration
-	announcementTTL  uint32
-	discoverInterval time.Duration
-	enforceInterval  time.Duration
+	announceInterval   time.Duration
+	announcementTTL    uint32
+	discoverInterval   time.Duration
+	enforceInterval    time.Duration
+	relayProbeInterval time.Duration
 
 	mu          sync.RWMutex
 	aclProvider types.ACLProvider
 	discovery   types.DiscoveryProvider
+	relayPool   *relay.RelayPool
 	node        *transport.Node
 	dnsServer   *dns.LocalDNSServer
 	socks5      *proxy.SOCKS5Server
@@ -167,6 +188,7 @@ type Daemon struct {
 	started   bool
 	closed    bool
 	startedAt time.Time
+	runCtx    context.Context
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
 }
@@ -318,20 +340,27 @@ func New(cfg *config.Config, opts ...Option) (*Daemon, error) {
 		}
 	}
 
+	configureTUN := opt.configureTUN
+	if configureTUN == nil {
+		configureTUN = tun.ConfigureInterface
+	}
+
 	d := &Daemon{
-		cfg:              &cfgCopy,
-		meshID:           meshID,
-		id:               id,
-		resolver:         resolver,
-		logger:           logger,
-		tunDev:           opt.tunDevice,
-		announceInterval: announceInterval,
-		announcementTTL:  uint32(ttlSec),
-		discoverInterval: discoverInterval,
-		enforceInterval:  enforceInterval,
-		aclProvider:      aclProv,
-		discovery:        discProv,
-		knownPeers:       make(map[types.ADNLID]*discoveredPeer),
+		cfg:                &cfgCopy,
+		meshID:             meshID,
+		id:                 id,
+		resolver:           resolver,
+		logger:             logger,
+		tunDev:             opt.tunDevice,
+		configureTUN:       configureTUN,
+		announceInterval:   announceInterval,
+		announcementTTL:    uint32(ttlSec),
+		discoverInterval:   discoverInterval,
+		enforceInterval:    enforceInterval,
+		relayProbeInterval: opt.relayProbeInterval,
+		aclProvider:        aclProv,
+		discovery:          discProv,
+		knownPeers:         make(map[types.ADNLID]*discoveredPeer),
 	}
 
 	if aclProv != nil {
@@ -355,19 +384,33 @@ func New(cfg *config.Config, opts ...Option) (*Daemon, error) {
 
 func (d *Daemon) initTransportAndRouter() error {
 	if d.node != nil {
+		if d.tunDev != nil && d.tunRouter == nil {
+			d.tunRouter = tun.NewRouter(d.tunDev, d.resolver, d.node.SendPacket)
+		}
 		return nil
 	}
 
-	var pktHandler func(from types.ADNLID, pkt []byte)
-	if d.tunDev != nil {
-		pktHandler = func(from types.ADNLID, pkt []byte) {
-			d.mu.RLock()
-			router := d.tunRouter
-			d.mu.RUnlock()
-			if router != nil {
-				_ = router.HandleIncoming(from, pkt)
-			}
+	pktHandler := func(from types.ADNLID, pkt []byte) {
+		d.mu.RLock()
+		router := d.tunRouter
+		d.mu.RUnlock()
+		if router != nil {
+			_ = router.HandleIncoming(from, pkt)
 		}
+	}
+
+	if len(d.cfg.Relays) > 0 && d.relayPool == nil {
+		pool, err := relay.NewRelayPool(relay.PoolConfig{
+			Addrs:         d.cfg.Relays,
+			PrivateKey:    d.id.PrivateKey,
+			LocalID:       d.id.ADNLID,
+			ProbeInterval: d.relayProbeInterval,
+			OnFailover:    d.handleRelayFailover,
+		})
+		if err != nil {
+			return fmt.Errorf("daemon: init relay pool: %w", err)
+		}
+		d.relayPool = pool
 	}
 
 	node, err := transport.NewNode(transport.NodeConfig{
@@ -378,6 +421,7 @@ func (d *Daemon) initTransportAndRouter() error {
 		ACL:                d.aclProvider,
 		Discovery:          d.discovery,
 		RelayAddrs:         d.cfg.Relays,
+		RelayPool:          d.relayPool,
 		AllowedTargetCheck: buildAllowedTargetCheck(d.cfg.AllowedLocalTargets),
 		PacketHandler:      pktHandler,
 	})
@@ -392,6 +436,24 @@ func (d *Daemon) initTransportAndRouter() error {
 	return nil
 }
 
+func (d *Daemon) handleRelayFailover(from, to string) {
+	d.logger.Printf("relay failover: %s -> %s", from, to)
+	d.mu.RLock()
+	if d.closed || d.runCtx == nil {
+		d.mu.RUnlock()
+		return
+	}
+	ctx := d.runCtx
+	d.wg.Add(1)
+	d.mu.RUnlock()
+	go func() {
+		defer d.wg.Done()
+		if err := d.AnnounceNow(ctx); err != nil && ctx.Err() == nil {
+			d.logger.Printf("post-failover announce error: %v", err)
+		}
+	}()
+}
+
 func (d *Daemon) Start(ctx context.Context) error {
 	d.mu.Lock()
 	if d.started {
@@ -403,12 +465,35 @@ func (d *Daemon) Start(ctx context.Context) error {
 		return errors.New("daemon: closed")
 	}
 	runCtx, cancel := context.WithCancel(ctx)
+	d.runCtx = runCtx
 	d.cancel = cancel
 	d.mu.Unlock()
 
 	fail := func(err error) error {
 		_ = d.Close()
 		return err
+	}
+
+	if d.tunDev == nil && d.cfg.TUN.Enabled {
+		dev, err := tun.OpenOSDevice(d.cfg.TUN.Name, d.cfg.TUN.MTU)
+		if err != nil {
+			return fail(fmt.Errorf("daemon: open os tun: %w", err))
+		}
+		d.mu.Lock()
+		d.tunDev = dev
+		d.cleanups = append(d.cleanups, func() { _ = dev.Close() })
+		d.mu.Unlock()
+	}
+
+	if d.tunDev != nil && d.cfg.TUN.AutoConfigure {
+		if err := d.configureTUN(tun.InterfaceConfig{
+			Name:       d.tunDev.Name(),
+			LocalIP:    d.id.MeshIP.String(),
+			SubnetCIDR: d.cfg.TUN.SubnetCIDR,
+			MTU:        d.tunDev.MTU(),
+		}); err != nil {
+			return fail(fmt.Errorf("daemon: auto-configure tun %s: %w", d.tunDev.Name(), err))
+		}
 	}
 
 	if err := d.initNetworkProviders(runCtx); err != nil {
@@ -601,6 +686,7 @@ func (d *Daemon) closeInternal(wait bool) error {
 	dnsSrv := d.dnsServer
 	tunRouter := d.tunRouter
 	node := d.node
+	pool := d.relayPool
 	cleanups := append([]func(){}, d.cleanups...)
 	d.cleanups = nil
 	d.mu.Unlock()
@@ -644,6 +730,11 @@ func (d *Daemon) closeInternal(wait bool) error {
 			errs = append(errs, err)
 		}
 	}
+	if pool != nil {
+		if err := pool.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+			errs = append(errs, err)
+		}
+	}
 	for _, fn := range cleanups {
 		if fn != nil {
 			fn()
@@ -656,6 +747,18 @@ func (d *Daemon) closeInternal(wait bool) error {
 	return errors.Join(errs...)
 }
 
+func (d *Daemon) announcedRelays() []string {
+	d.mu.RLock()
+	pool := d.relayPool
+	d.mu.RUnlock()
+	if pool != nil {
+		if healthy := pool.HealthyRelays(); len(healthy) > 0 {
+			return healthy
+		}
+	}
+	return d.cfg.Relays
+}
+
 func (d *Daemon) AnnounceNow(ctx context.Context) error {
 	d.mu.RLock()
 	disc := d.discovery
@@ -665,7 +768,7 @@ func (d *Daemon) AnnounceNow(ctx context.Context) error {
 	}
 
 	endpoints := d.advertisedEndpoints()
-	rec, err := d.id.SignAnnouncement(d.meshID, d.cfg.NodeName, endpoints, d.cfg.Relays, d.announcementTTL)
+	rec, err := d.id.SignAnnouncement(d.meshID, d.cfg.NodeName, endpoints, d.announcedRelays(), d.announcementTTL)
 	if err != nil {
 		return fmt.Errorf("sign announcement: %w", err)
 	}
@@ -940,11 +1043,18 @@ func (d *Daemon) Status() Status {
 	startedAt := d.startedAt
 	knownCount := len(d.knownPeers)
 	node := d.node
+	pool := d.relayPool
 	d.mu.RUnlock()
 
 	connectedCount := 0
 	if node != nil {
 		connectedCount = len(node.ConnectedPeers())
+	}
+
+	var poolStats *relay.PoolStats
+	if pool != nil {
+		ps := pool.Stats()
+		poolStats = &ps
 	}
 
 	var uptime float64
@@ -964,6 +1074,7 @@ func (d *Daemon) Status() Status {
 		SOCKS5Addr:     d.SOCKS5Addr(),
 		DNSAddr:        d.DNSAddr(),
 		Relays:         append([]string(nil), d.cfg.Relays...),
+		RelayPool:      poolStats,
 		ConnectedPeers: connectedCount,
 		KnownPeers:     knownCount,
 		UptimeSeconds:  uptime,
@@ -1105,4 +1216,10 @@ func (d *Daemon) Transport() *transport.Node {
 
 func (d *Daemon) Resolver() *dns.MeshResolver {
 	return d.resolver
+}
+
+func (d *Daemon) RelayPool() *relay.RelayPool {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.relayPool
 }

@@ -250,6 +250,9 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		s.handleConnect(ctx, conn)
 	case MsgAccept:
 		s.handleAccept(conn)
+	case MsgPing:
+		_, _ = conn.Write([]byte{MsgPong})
+		_ = conn.Close()
 	default:
 		_ = writeErrorMsg(conn, fmt.Sprintf("unknown message type 0x%02x", msgType[0]))
 		_ = conn.Close()

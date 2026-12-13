@@ -1,0 +1,25 @@
+[Unit]
+Description=ton-mesh Zero-Knowledge NAT Relay
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tonmesh
+Group=tonmesh
+ExecStart=/usr/local/bin/ton-mesh relay --listen 0.0.0.0:19445
+Restart=on-failure
+RestartSec=5s
+
+NoNewPrivileges=true
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

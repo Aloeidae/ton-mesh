@@ -1,0 +1,51 @@
+services:
+  ton-mesh-relay:
+    build: .
+    image: ton-mesh:latest
+    container_name: ton-mesh-relay
+    command: ["relay", "--listen", "0.0.0.0:19445"]
+    ports:
+      - "19445:19445/tcp"
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+
+  ton-mesh-bootstrap:
+    build: .
+    image: ton-mesh:latest
+    container_name: ton-mesh-bootstrap
+    command: ["bootstrap", "--listen", "0.0.0.0:19446"]
+    ports:
+      - "19446:19446/tcp"
+    restart: unless-stopped
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+
+  # Optional full mesh node daemon.
+  # Generate ./config/ton-mesh.yaml and ./data/ton-mesh.key first, then uncomment.
+  #
+  # ton-mesh-node:
+  #   build: .
+  #   image: ton-mesh:latest
+  #   container_name: ton-mesh-node
+  #   command: ["up", "--config", "/etc/ton-mesh/ton-mesh.yaml"]
+  #   depends_on:
+  #     - ton-mesh-relay
+  #     - ton-mesh-bootstrap
+  #   ports:
+  #     - "19443:19443/tcp"
+  #     - "19443:19443/udp"
+  #     - "127.0.0.1:19444:19444/tcp"
+  #   volumes:
+  #     - ./config:/etc/ton-mesh:ro
+  #     - ./data:/var/lib/ton-mesh
+  #   # Uncomment for native Linux TUN L3 mode with tun.auto_configure: true:
+  #   # cap_add:
+  #   #   - NET_ADMIN
+  #   # devices:
+  #   #   - /dev/net/tun:/dev/net/tun
+  #   restart: unless-stopped
+  #   security_opt:
+  #     - no-new-privileges:true
