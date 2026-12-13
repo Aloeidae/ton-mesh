@@ -31,6 +31,7 @@ import (
 const (
 	defaultDiscoverInterval   = 5 * time.Second
 	defaultACLEnforceInterval = 10 * time.Second
+	certExpiryWarnThreshold   = 7 * 24 * time.Hour
 )
 
 type Option func(*daemonOptions)
@@ -125,18 +126,21 @@ type Status struct {
 	ADNLID         string           `json:"adnl_id"`
 	MeshID         string           `json:"mesh_id"`
 	MeshIP         string           `json:"mesh_ip"`
-	NodeName       string           `json:"node_name"`
-	MeshName       string           `json:"mesh_name"`
-	Transport      string           `json:"transport,omitempty"`
-	ListenAddr     string           `json:"listen_addr"`
-	ControlAddr    string           `json:"control_addr"`
-	SOCKS5Addr     string           `json:"socks5_addr"`
-	DNSAddr        string           `json:"dns_addr"`
-	Relays         []string         `json:"relays,omitempty"`
-	RelayPool      *relay.PoolStats `json:"relay_pool,omitempty"`
-	ConnectedPeers int              `json:"connected_peers"`
-	KnownPeers     int              `json:"known_peers"`
-	UptimeSeconds  float64          `json:"uptime_seconds"`
+	NodeName             string           `json:"node_name"`
+	MeshName             string           `json:"mesh_name"`
+	Transport            string           `json:"transport,omitempty"`
+	EnablePQC            bool             `json:"enable_pqc,omitempty"`
+	ListenAddr           string           `json:"listen_addr"`
+	ControlAddr          string           `json:"control_addr"`
+	SOCKS5Addr           string           `json:"socks5_addr"`
+	DNSAddr              string           `json:"dns_addr"`
+	Relays               []string         `json:"relays,omitempty"`
+	RelayPool            *relay.PoolStats `json:"relay_pool,omitempty"`
+	DeviceCertExpiresAt  int64            `json:"device_cert_expires_at,omitempty"`
+	DeviceCertTTLSeconds *float64         `json:"device_cert_ttl_seconds,omitempty"`
+	ConnectedPeers       int              `json:"connected_peers"`
+	KnownPeers           int              `json:"known_peers"`
+	UptimeSeconds        float64          `json:"uptime_seconds"`
 }
 
 type PeerEntry struct {
@@ -268,6 +272,11 @@ func New(cfg *config.Config, opts ...Option) (*Daemon, error) {
 		}
 	}
 
+	logger := opt.logger
+	if logger == nil {
+		logger = log.New(io.Discard, "", 0)
+	}
+
 	deviceCert := opt.deviceCert
 	if deviceCert == nil && strings.TrimSpace(cfgCopy.DeviceCertFile) != "" {
 		deviceCert, err = auth.LoadDeviceCert(cfgCopy.DeviceCertFile)
@@ -275,10 +284,16 @@ func New(cfg *config.Config, opts ...Option) (*Daemon, error) {
 			return nil, fmt.Errorf("daemon: load device_cert_file: %w", err)
 		}
 	}
-
-	logger := opt.logger
-	if logger == nil {
-		logger = log.New(io.Discard, "", 0)
+	if deviceCert != nil {
+		now := time.Now().UTC()
+		expectedContract := strings.TrimSpace(cfgCopy.ACL.ContractAddress)
+		if err := deviceCert.VerifyCrypto(now, expectedContract, id.ADNLID); err != nil {
+			return nil, fmt.Errorf("daemon: invalid device certificate: %w", err)
+		}
+		if rem := time.Unix(deviceCert.ExpiresAt, 0).UTC().Sub(now); rem < certExpiryWarnThreshold {
+			logger.Printf("warning: device certificate expires in %s (at %s); renew with `ton-mesh login`",
+				rem.Truncate(time.Second), time.Unix(deviceCert.ExpiresAt, 0).UTC().Format(time.RFC3339))
+		}
 	}
 
 	resolver := opt.resolver
@@ -435,6 +450,7 @@ func (d *Daemon) initTransportAndRouter() error {
 		PrivateKey:         d.id.PrivateKey,
 		MeshID:             d.meshID,
 		Transport:          d.cfg.Transport,
+		EnablePQC:          d.cfg.EnablePQC,
 		ListenAddr:         d.cfg.ListenAddr,
 		ACL:                d.aclProvider,
 		DeviceCert:         d.deviceCert,
@@ -832,7 +848,7 @@ func (d *Daemon) DiscoverNow(ctx context.Context) error {
 		var aclPeer *types.PeerInfo
 		if aclProv != nil {
 			dec, err := aclProv.IsAuthorized(ctx, rec.ADNLID)
-			if err != nil || dec == nil || !dec.Allowed {
+			if err != nil || dec == nil || (!dec.Allowed && !dec.NeedsCert) {
 				d.mu.Lock()
 				delete(d.knownPeers, rec.ADNLID)
 				d.mu.Unlock()
@@ -909,7 +925,7 @@ func (d *Daemon) EnforceACLNow(ctx context.Context) error {
 
 		for _, id := range ids {
 			dec, err := aclProv.IsAuthorized(ctx, id)
-			if err != nil || dec == nil || !dec.Allowed {
+			if err != nil || dec == nil || (!dec.Allowed && !dec.NeedsCert) {
 				d.mu.Lock()
 				delete(d.knownPeers, id)
 				d.mu.Unlock()
@@ -1081,22 +1097,35 @@ func (d *Daemon) Status() Status {
 		uptime = time.Since(startedAt).Seconds()
 	}
 
+	var (
+		certExp int64
+		certTTL *float64
+	)
+	if d.deviceCert != nil {
+		certExp = d.deviceCert.ExpiresAt
+		rem := time.Until(time.Unix(d.deviceCert.ExpiresAt, 0).UTC()).Seconds()
+		certTTL = &rem
+	}
+
 	return Status{
-		ADNLID:         d.id.ADNLID.Hex(),
-		MeshID:         hex.EncodeToString(d.meshID[:]),
-		MeshIP:         d.id.MeshIP.String(),
-		NodeName:       d.cfg.NodeName,
-		MeshName:       d.cfg.MeshName,
-		Transport:      d.cfg.Transport,
-		ListenAddr:     d.ListenAddr(),
-		ControlAddr:    d.ControlAddr(),
-		SOCKS5Addr:     d.SOCKS5Addr(),
-		DNSAddr:        d.DNSAddr(),
-		Relays:         append([]string(nil), d.cfg.Relays...),
-		RelayPool:      poolStats,
-		ConnectedPeers: connectedCount,
-		KnownPeers:     knownCount,
-		UptimeSeconds:  uptime,
+		ADNLID:               d.id.ADNLID.Hex(),
+		MeshID:               hex.EncodeToString(d.meshID[:]),
+		MeshIP:               d.id.MeshIP.String(),
+		NodeName:             d.cfg.NodeName,
+		MeshName:             d.cfg.MeshName,
+		Transport:            d.cfg.Transport,
+		EnablePQC:            d.cfg.EnablePQC,
+		ListenAddr:           d.ListenAddr(),
+		ControlAddr:          d.ControlAddr(),
+		SOCKS5Addr:           d.SOCKS5Addr(),
+		DNSAddr:              d.DNSAddr(),
+		Relays:               append([]string(nil), d.cfg.Relays...),
+		RelayPool:            poolStats,
+		DeviceCertExpiresAt:  certExp,
+		DeviceCertTTLSeconds: certTTL,
+		ConnectedPeers:       connectedCount,
+		KnownPeers:           knownCount,
+		UptimeSeconds:        uptime,
 	}
 }
 

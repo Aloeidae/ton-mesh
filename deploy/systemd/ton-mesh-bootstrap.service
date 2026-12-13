@@ -1,0 +1,26 @@
+[Unit]
+Description=ton-mesh HTTP Peer Directory Bootstrap Server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tonmesh
+Group=tonmesh
+EnvironmentFile=-/etc/ton-mesh/env
+ExecStart=/usr/local/bin/ton-mesh bootstrap --listen 0.0.0.0:19446
+Restart=on-failure
+RestartSec=5s
+
+NoNewPrivileges=true
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

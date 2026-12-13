@@ -8,6 +8,7 @@ Type=simple
 User=tonmesh
 Group=tonmesh
 WorkingDirectory=/var/lib/ton-mesh
+EnvironmentFile=-/etc/ton-mesh/env
 ExecStart=/usr/local/bin/ton-mesh up --config /etc/ton-mesh/ton-mesh.yaml
 Restart=on-failure
 RestartSec=5s

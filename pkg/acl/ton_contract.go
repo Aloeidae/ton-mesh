@@ -428,10 +428,10 @@ func (a *TONContractACL) VerifyWalletPublicKey(ctx context.Context, walletAddr s
 	if err != nil {
 		return fmt.Errorf("ton masterchain info: %w", err)
 	}
-	return a.verifyWalletPublicKeyAtBlock(ctx, block, parsedWallet, expectedPubKey, now)
+	return a.verifyWalletPublicKeyAtBlock(ctx, block, parsedWallet, expectedPubKey, "", now)
 }
 
-// AuthorizeWithCert verifies a peer using on-chain MeshACL and an optional wallet-signed DeviceCert.
+// AuthorizeWithCert verifies a peer using local DeviceCert crypto checks first, then on-chain MeshACL + NFT checks.
 func (a *TONContractACL) AuthorizeWithCert(ctx context.Context, id types.ADNLID, cert *auth.DeviceCert) (*types.ACLDecision, error) {
 	if cert == nil {
 		return a.IsAuthorized(ctx, id)
@@ -449,6 +449,15 @@ func (a *TONContractACL) AuthorizeWithCert(ctx context.Context, id types.ADNLID,
 		return &types.ACLDecision{
 			Allowed:   false,
 			Reason:    "zero ADNL ID",
+			CheckedAt: now,
+		}, nil
+	}
+
+	// Reject malformed, forged, wrong-device, wrong-contract, or expired certs before any liteserver RPC.
+	if err := cert.VerifyCrypto(now, a.contract.String(), id); err != nil {
+		return &types.ACLDecision{
+			Allowed:   false,
+			Reason:    fmt.Sprintf("%v: %v", ErrDeviceCertInvalid, err),
 			CheckedAt: now,
 		}, nil
 	}
@@ -579,23 +588,35 @@ func (a *TONContractACL) Sync(ctx context.Context) error {
 		return err
 	}
 
-	block, err := a.client.CurrentMasterchainInfo(ctx)
-	if err != nil {
-		return fmt.Errorf("sync masterchain info: %w", err)
-	}
-
+	now := a.now()
 	a.mu.Lock()
 	a.meshInfoCache = nil
 	clear(a.certCache)
 	clear(a.walletPubKeyCache)
 	clear(a.nftCache)
 	ids := make([]types.ADNLID, 0, len(a.cache))
-	for id := range a.cache {
+	for id, entry := range a.cache {
+		if !now.Before(entry.expiresAt) {
+			delete(a.cache, id)
+			continue
+		}
+		if entry.decision == nil || (!entry.decision.Allowed && entry.decision.Peer == nil) {
+			delete(a.cache, id)
+			continue
+		}
 		ids = append(ids, id)
 	}
 	a.mu.Unlock()
 
-	now := a.now()
+	if len(ids) == 0 {
+		return nil
+	}
+
+	block, err := a.client.CurrentMasterchainInfo(ctx)
+	if err != nil {
+		return fmt.Errorf("sync masterchain info: %w", err)
+	}
+
 	var errs []error
 	for _, id := range ids {
 		if _, err := a.evaluateAtBlock(ctx, block, id, now); err != nil {
@@ -858,7 +879,7 @@ func (a *TONContractACL) evaluateWithCertAtBlock(
 			}, nil
 		}
 
-		if err := a.verifyWalletPublicKeyAtBlock(ctx, block, walletAddr, walletPub, now); err != nil {
+		if err := a.verifyWalletPublicKeyAtBlock(ctx, block, walletAddr, walletPub, cert.WalletStateInit, now); err != nil {
 			dec := &types.ACLDecision{
 				Allowed:   false,
 				Peer:      peer,
@@ -956,6 +977,7 @@ func (a *TONContractACL) verifyWalletPublicKeyAtBlock(
 	block *ton.BlockIDExt,
 	walletAddr *address.Address,
 	expectedPubKey ed25519.PublicKey,
+	walletStateInit string,
 	now time.Time,
 ) error {
 	rawKey := walletAddr.StringRaw()
@@ -967,29 +989,49 @@ func (a *TONContractACL) verifyWalletPublicKeyAtBlock(
 	}
 
 	res, err := a.client.RunGetMethod(ctx, block, walletAddr, GetterGetPublicKey)
-	if err != nil {
-		return fmt.Errorf("run %s on %s: %w", GetterGetPublicKey, walletAddr.String(), err)
-	}
-	if res == nil {
-		return fmt.Errorf("%w: nil execution result for %s", ErrMalformedTVMResult, GetterGetPublicKey)
-	}
-	pubInt, err := res.Int(0)
-	if err != nil {
-		return fmt.Errorf("%w: %s[0]: %v", ErrMalformedTVMResult, GetterGetPublicKey, err)
-	}
-	if pubInt.Sign() <= 0 || pubInt.BitLen() > 256 {
-		return fmt.Errorf("%w: invalid uint256 wallet public key", ErrMalformedTVMResult)
+	if err == nil && res != nil {
+		if pubInt, intErr := res.Int(0); intErr == nil {
+			if pubInt.Sign() <= 0 || pubInt.BitLen() > 256 {
+				return fmt.Errorf("%w: invalid uint256 wallet public key", ErrMalformedTVMResult)
+			}
+			var onChainPub [ed25519.PublicKeySize]byte
+			pubInt.FillBytes(onChainPub[:])
+			a.putCachedWalletPubKey(rawKey, onChainPub, now)
+
+			expectedInt := new(big.Int).SetBytes(expectedPubKey)
+			if pubInt.Cmp(expectedInt) != 0 || subtle.ConstantTimeCompare(onChainPub[:], expectedPubKey) != 1 {
+				return ErrWalletPublicKeyMismatch
+			}
+			return nil
+		} else {
+			err = fmt.Errorf("%w: %s[0]: %v", ErrMalformedTVMResult, GetterGetPublicKey, intErr)
+		}
+	} else if err == nil {
+		err = fmt.Errorf("%w: nil execution result for %s", ErrMalformedTVMResult, GetterGetPublicKey)
+	} else {
+		err = fmt.Errorf("run %s on %s: %w", GetterGetPublicKey, walletAddr.String(), err)
 	}
 
-	var onChainPub [ed25519.PublicKeySize]byte
-	pubInt.FillBytes(onChainPub[:])
-	a.putCachedWalletPubKey(rawKey, onChainPub, now)
-
-	expectedInt := new(big.Int).SetBytes(expectedPubKey)
-	if pubInt.Cmp(expectedInt) != 0 || subtle.ConstantTimeCompare(onChainPub[:], expectedPubKey) != 1 {
-		return ErrWalletPublicKeyMismatch
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
-	return nil
+
+	// Fallback for uninitialized wallets or V1-V3 wallets lacking get_public_key.
+	if strings.TrimSpace(walletStateInit) != "" {
+		statePub, _, stateErr := auth.VerifyWalletStateInit(walletAddr, walletStateInit)
+		if stateErr != nil {
+			return fmt.Errorf("%w: %v", ErrWalletPublicKeyMismatch, stateErr)
+		}
+		if subtle.ConstantTimeCompare(statePub, expectedPubKey) != 1 {
+			return ErrWalletPublicKeyMismatch
+		}
+		var cached [ed25519.PublicKeySize]byte
+		copy(cached[:], statePub)
+		a.putCachedWalletPubKey(rawKey, cached, now)
+		return nil
+	}
+
+	return err
 }
 
 func (a *TONContractACL) verifyNFTOwnershipAtBlockCached(
@@ -1324,6 +1366,35 @@ func (a *TONContractACL) putCached(id types.ADNLID, dec *types.ACLDecision, now 
 		exp = dec.Peer.ExpiresAt
 	}
 	a.mu.Lock()
+	if _, exists := a.cache[id]; !exists && len(a.cache) >= maxAuxCacheEntries {
+		for k, entry := range a.cache {
+			if !now.Before(entry.expiresAt) {
+				delete(a.cache, k)
+			}
+		}
+		if len(a.cache) >= maxAuxCacheEntries {
+			for k, entry := range a.cache {
+				if entry.decision == nil || (!entry.decision.Allowed && entry.decision.Peer == nil) {
+					delete(a.cache, k)
+				}
+			}
+		}
+		if len(a.cache) >= maxAuxCacheEntries {
+			var oldestKey types.ADNLID
+			var oldestExp time.Time
+			first := true
+			for k, entry := range a.cache {
+				if first || entry.expiresAt.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = entry.expiresAt
+					first = false
+				}
+			}
+			if !first {
+				delete(a.cache, oldestKey)
+			}
+		}
+	}
 	a.cache[id] = aclCacheEntry{
 		decision:  cloneDecision(dec),
 		expiresAt: exp,

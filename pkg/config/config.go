@@ -85,6 +85,7 @@ type Config struct {
 	KeyFile             string                 `yaml:"key_file" json:"key_file"`
 	DeviceCertFile      string                 `yaml:"device_cert_file,omitempty" json:"device_cert_file,omitempty"`
 	Transport           string                 `yaml:"transport,omitempty" json:"transport,omitempty"`
+	EnablePQC           bool                   `yaml:"enable_pqc,omitempty" json:"enable_pqc,omitempty"`
 	ListenAddr          string                 `yaml:"listen_addr" json:"listen_addr"`
 	AdvertiseEndpoints  []string               `yaml:"advertise_endpoints,omitempty" json:"advertise_endpoints,omitempty"`
 	ControlAddr         string                 `yaml:"control_addr" json:"control_addr"`

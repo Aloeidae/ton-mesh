@@ -7,7 +7,8 @@ Wants=network-online.target
 Type=simple
 User=tonmesh
 Group=tonmesh
-ExecStart=/usr/local/bin/ton-mesh relay --listen 0.0.0.0:19445
+EnvironmentFile=-/etc/ton-mesh/env
+ExecStart=/usr/local/bin/ton-mesh relay --listen 0.0.0.0:19445 --metrics-addr 127.0.0.1:19447
 Restart=on-failure
 RestartSec=5s
 

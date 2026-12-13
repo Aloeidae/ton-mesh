@@ -44,9 +44,18 @@ Traditional mesh VPNs rely on a central coordinator (SaaS or self-hosted) to dis
 
 ## Quick Start
 
-### 1. Build
+### 1. Install or Build
 
-Requires **Go 1.24+**.
+Download a prebuilt binary from [GitHub Releases](https://github.com/Aloeidae/ton-mesh/releases/latest) (Linux, macOS, Windows `amd64`/`arm64`) and verify against `checksums.txt`:
+
+```bash
+curl -fsSLO https://github.com/Aloeidae/ton-mesh/releases/download/v0.4.0/ton-mesh_linux_amd64
+curl -fsSLO https://github.com/Aloeidae/ton-mesh/releases/download/v0.4.0/checksums.txt
+sha256sum -c --ignore-missing checksums.txt
+chmod +x ton-mesh_linux_amd64 && sudo mv ton-mesh_linux_amd64 /usr/local/bin/ton-mesh
+```
+
+Or build from source (requires **Go 1.24+**):
 
 ```bash
 git clone https://github.com/Aloeidae/ton-mesh.git
@@ -60,13 +69,14 @@ On Windows:
 go build -o bin\ton-mesh.exe .\cmd\ton-mesh
 ```
 
-### 2. Generate Identity & Config
+### 2. Generate Identity & Config (or One-Command Join)
 
 ```bash
-# Generate an Ed25519 keypair, ADNL ID, and 10.69.x.y Mesh IP
-./bin/ton-mesh keygen --out ./ton-mesh.key
+# One-command team onboarding (keygen + optional TonConnect NFT login + ready-to-run ton-mesh.yaml)
+./bin/ton-mesh join --name laptop.myteam.ton --mesh myteam.ton --acl-contract EQ... --nft EQ...
 
-# Create a starter config (pass --acl-contract EQ... to use on-chain ACL)
+# Or step by step:
+./bin/ton-mesh keygen --out ./ton-mesh.key
 ./bin/ton-mesh init --name gpu-1.myteam.ton --mesh myteam.ton --out ./ton-mesh.yaml
 ```
 
@@ -75,27 +85,29 @@ go build -o bin\ton-mesh.exe .\cmd\ton-mesh
 Useful for peers behind symmetric NATs or isolated LAN/CI networks:
 
 ```bash
-# Zero-knowledge NAT relay
-./bin/ton-mesh relay --listen 0.0.0.0:19445
+# Zero-knowledge NAT relay (with optional /healthz, /v1/stats, /metrics endpoint)
+./bin/ton-mesh relay --listen 0.0.0.0:19445 --metrics-addr 127.0.0.1:19447
 
 # Private HTTP peer directory
 ./bin/ton-mesh bootstrap --listen 0.0.0.0:19446
 ```
 
-### 4. Start the Daemon & Inspect the Mesh
+### 4. Preflight, Start the Daemon & Inspect the Mesh
 
 ```bash
+# Run preflight diagnostics (key perms, cert expiry, TUN readiness, MeshACL, relays, daemon)
+./bin/ton-mesh doctor --config ./ton-mesh.yaml
+
+# Inspect a DeviceCert (add --verify-onchain to check wallet + NFT live)
+./bin/ton-mesh cert-inspect --cert ./device-cert.json
+
 # Run the node daemon
 ./bin/ton-mesh up --config ./ton-mesh.yaml
 
-# Query local node status
+# Query local node status, peers, or ping (automatically uses TON_MESH_CONTROL_TOKEN or --token)
 ./bin/ton-mesh status
-
-# List connected and discovered peers
 ./bin/ton-mesh peers
-
-# Measure encrypted tunnel RTT by name, Mesh IP, or ADNL ID
-./bin/ton-mesh ping db-1.myteam.ton
+./bin/ton-mesh ping db-1.myteam.ton --json
 ```
 
 ---
@@ -145,7 +157,7 @@ Pass `--cert ./device-cert.json` to `ton-mesh connect` (or set `device_cert_file
 During the handshake, the server verifies:
 1. `MeshACL` revocation status (revoked devices are always denied).
 2. `DeviceCert` Ed25519 signature (`ton_proof_v2` or `direct_ed25519`), expiry, mesh contract binding, and device ADNL ID binding.
-3. On-chain `get_public_key` on the wallet contract (proves the signing key controls `wallet_address`).
+3. On-chain `get_public_key` on the wallet contract (with automatic cryptographic `wallet_state_init` fallback for uninitialized or V1-W5 wallets).
 4. On-chain TEP-62 `get_nft_data` on `nft_item_address` (proves `wallet_address` currently owns an initialized NFT from the mesh's collection).
 
 Verified decisions are cached for `cache_ttl_seconds` (default 30s). If the NFT is transferred away or the device is revoked in `MeshACL`, active sessions are dropped automatically on re-check.
@@ -176,6 +188,7 @@ Hardened unit templates live in [`deploy/systemd/`](deploy/systemd/):
 
 - [`deploy/systemd/ton-mesh.service`](deploy/systemd/ton-mesh.service): mesh node daemon (`Restart=on-failure`, `AmbientCapabilities=CAP_NET_ADMIN`, `NoNewPrivileges=true`)
 - [`deploy/systemd/ton-mesh-relay.service`](deploy/systemd/ton-mesh-relay.service): standalone zero-knowledge relay (`Restart=on-failure`, `NoNewPrivileges=true`, zero Linux capabilities)
+- [`deploy/systemd/ton-mesh-bootstrap.service`](deploy/systemd/ton-mesh-bootstrap.service): standalone HTTP peer bootstrap directory (`Restart=on-failure`, `NoNewPrivileges=true`)
 
 ```bash
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin tonmesh
@@ -280,6 +293,7 @@ key_file: ./ton-mesh.key
 device_cert_file: "" # optional DeviceCert JSON from `ton-mesh login` / `cert-sign`
 
 transport: tcp # tcp | quic
+enable_pqc: false # set true to enable hybrid ML-KEM-768 post-quantum handshakes in daemon mode
 listen_addr: 0.0.0.0:19443
 advertise_endpoints:
   - 203.0.113.10:19443
@@ -372,7 +386,7 @@ Modes:
 
 ```text
 ton-mesh/
-├── cmd/ton-mesh/       # CLI (keygen, init, up, expose, connect, login, cert-sign, acl-hash, status, peers, ping, relay, bootstrap)
+├── cmd/ton-mesh/       # CLI (keygen, init, join, up, expose, connect, login, cert-sign, cert-inspect, doctor, acl-hash, status, peers, ping, relay, bootstrap)
 ├── contracts/          # Tolk MeshACL contract, TS wrappers, deploy script, sandbox tests
 ├── deploy/systemd/     # Hardened systemd service units for node daemon and relay
 ├── docs/               # Architecture overview and wire/ABI specification
@@ -433,13 +447,19 @@ cd contracts && npm test
 - [x] Privacy-preserving blinded `MeshACL` peer ID lookups (`ton-mesh acl-hash`, `acl.blind_salt`)
 - [x] Linux `/dev/net/tun` adapter, Prometheus `/metrics`, and optional control API bearer auth
 
-### v0.3 (Current)
+### v0.3
 - [x] Live on-chain TEP-62 `get_nft_data` ownership verification for `MODE_NFT_GATED` meshes
 - [x] Zero-config Wallet -> Device -> NFT delegation (`ton-mesh login`, `ton-mesh cert-sign`, `DeviceCert`, transcript-bound handshake extension, and on-chain `get_public_key` + `get_nft_data` verification)
 - [x] End-to-end QUIC transport wired into daemon, `expose`, and `connect` (`--transport quic`, `transport: quic`)
 - [x] OS-native macOS `utun` and Windows WinTun L3 adapters (pure Go, zero CGo)
 - [x] Automated cross-platform release workflow (`linux`, `darwin`, `windows` binaries + SHA-256 checksums)
 - [x] Multi-stage Docker / Docker Compose stack, hardened systemd units, OS TUN auto-configuration (`tun.auto_configure`), and automatic multi-relay health monitoring & failover
+
+### v0.4 (Current)
+- [x] Uninitialized and V1-W5 wallet `wallet_state_init` cryptographic verification fallback in `DeviceCert` and `TONContractACL`
+- [x] Local `ton-mesh login` CSRF/Origin/Host hardening, `connectionRestored` fix, light/dark UI refresh, and lightweight static manifest icon
+- [x] Bounded `TONContractACL` cache + local signature check prior to liteserver RPCs + `NeedsCert` handling in daemon discovery
+- [x] `ton-mesh doctor`, `ton-mesh cert-inspect`, `ton-mesh join`, `enable_pqc` daemon config, `--metrics-addr` on `relay`, and `TON_MESH_CONTROL_TOKEN` CLI auth support
 
 ### Next
 - [ ] TON payment-channel incentivized relays

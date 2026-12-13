@@ -35,7 +35,9 @@ import (
 	"github.com/Aloeidae/ton-mesh/pkg/types"
 )
 
-var appVersion = "0.3.0"
+var appVersion = "0.4.0"
+
+const certExpiryWarnThreshold = 7 * 24 * time.Hour
 
 const (
 	protocolVersion = "ton-mesh/1"
@@ -67,6 +69,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		err = cmdKeygen(subArgs, stdout, stderr)
 	case "init":
 		err = cmdInit(subArgs, stdout, stderr)
+	case "join":
+		err = cmdJoin(subArgs, stdout, stderr)
 	case "up":
 		err = cmdUp(subArgs, stdout, stderr)
 	case "expose":
@@ -77,8 +81,12 @@ func run(args []string, stdout, stderr io.Writer) int {
 		err = cmdLogin(subArgs, stdout, stderr)
 	case "cert-sign":
 		err = cmdCertSign(subArgs, stdout, stderr)
+	case "cert-inspect":
+		err = cmdCertInspect(subArgs, stdout, stderr)
 	case "acl-hash":
 		err = cmdACLHash(subArgs, stdout, stderr)
+	case "doctor":
+		err = cmdDoctor(subArgs, stdout, stderr)
 	case "status":
 		err = cmdStatus(subArgs, stdout, stderr)
 	case "peers":
@@ -118,20 +126,23 @@ Usage:
   ton-mesh <command> [flags]
 
 Commands:
-  keygen      Generate a new Ed25519 node keypair and print ADNL ID + Mesh IP
-  init        Scaffold a ready-to-edit YAML configuration file
-  up          Start the ton-mesh node daemon
-  expose      Expose a local TCP service behind an encrypted TON ACL tunnel
-  connect     Connect a local port to a remote ton-mesh expose tunnel
-  login       Authorize this device via TonConnect wallet signature (device-cert.json)
-  cert-sign   Sign a DeviceCert headlessly with a wallet Ed25519 key (CI/testing)
-  acl-hash    Compute a blinded 256-bit MeshACL lookup key from an ADNL ID + salt
-  status      Query the running daemon status via local control API
-  peers       List connected and discovered mesh peers
-  ping        Send encrypted mesh pings to a peer by .ton name, Mesh IP, or ADNL ID
-  relay       Run a standalone zero-knowledge NAT-traversal relay server
-  bootstrap   Run a standalone HTTP peer directory bootstrap server
-  version     Print build version and protocol details
+  keygen        Generate a new Ed25519 node keypair and print ADNL ID + Mesh IP
+  init          Scaffold a ready-to-edit YAML configuration file
+  join          Single-command onboarding: keygen, optional TonConnect login, and config setup
+  up            Start the ton-mesh node daemon
+  expose        Expose a local TCP service behind an encrypted TON ACL tunnel
+  connect       Connect a local port to a remote ton-mesh expose tunnel
+  login         Authorize this device via TonConnect wallet signature (device-cert.json)
+  cert-sign     Sign a DeviceCert headlessly with a wallet Ed25519 key (CI/testing)
+  cert-inspect  Inspect and verify a device-cert.json file (locally or on-chain)
+  acl-hash      Compute a blinded 256-bit MeshACL lookup key from an ADNL ID + salt
+  doctor        Run preflight diagnostics for keys, certs, TUN, MeshACL, relays, and daemon
+  status        Query the running daemon status via local control API
+  peers         List connected and discovered mesh peers
+  ping          Send encrypted mesh pings to a peer by .ton name, Mesh IP, or ADNL ID
+  relay         Run a standalone zero-knowledge NAT-traversal relay server
+  bootstrap     Run a standalone HTTP peer directory bootstrap server
+  version       Print build version and protocol details
 
 Run "ton-mesh <command> --help" for flags and usage of a specific command.
 `)
@@ -343,6 +354,11 @@ func runExpose(ctx context.Context, args []string, stdout, stderr io.Writer, onR
 		if err != nil {
 			return fmt.Errorf("load cert %q: %w", path, err)
 		}
+		now := time.Now().UTC()
+		if err := devCert.VerifyCrypto(now, strings.TrimSpace(*aclContract), id.ADNLID); err != nil {
+			return fmt.Errorf("device cert %q invalid for key %s: %w", path, id.ADNLID.ShortHex(), err)
+		}
+		warnIfCertExpiringSoon(stderr, path, devCert, now)
 	}
 
 	var (
@@ -393,9 +409,17 @@ func runExpose(ctx context.Context, args []string, stdout, stderr io.Writer, onR
 		if tonACL.Blinded() {
 			blindNote = ", blinded"
 		}
-		if staticACL != nil && len(peerNFTs) == 0 {
-			aclProv = acl.NewCompositeACL(staticACL, tonACL)
-			aclLabel = fmt.Sprintf("composite (%s + ton-contract %s%s)", *aclFile, addr, blindNote)
+		if staticACL != nil {
+			if len(peerNFTs) == 0 {
+				aclProv = acl.NewCompositeACL(staticACL, tonACL)
+				aclLabel = fmt.Sprintf("composite (%s + ton-contract %s%s)", *aclFile, addr, blindNote)
+			} else if nonNFTStatic, kept := filterStaticACLWithoutNFTs(staticACL, peerNFTs); kept > 0 {
+				aclProv = acl.NewCompositeACL(nonNFTStatic, tonACL)
+				aclLabel = fmt.Sprintf("composite (%d static + ton-contract %s%s)", kept, addr, blindNote)
+			} else {
+				aclProv = tonACL
+				aclLabel = fmt.Sprintf("ton-contract (%s via %s%s)", addr, *network, blindNote)
+			}
 		} else {
 			aclProv = tonACL
 			aclLabel = fmt.Sprintf("ton-contract (%s via %s%s)", addr, *network, blindNote)
@@ -513,9 +537,11 @@ func runConnect(ctx context.Context, args []string, stdout, stderr io.Writer, on
 		if err != nil {
 			return fmt.Errorf("load cert %q: %w", path, err)
 		}
-		if err := devCert.VerifyCrypto(time.Now().UTC(), "", id.ADNLID); err != nil {
+		now := time.Now().UTC()
+		if err := devCert.VerifyCrypto(now, "", id.ADNLID); err != nil {
 			return fmt.Errorf("device cert %q invalid for key %s: %w", path, id.ADNLID.ShortHex(), err)
 		}
+		warnIfCertExpiringSoon(stderr, path, devCert, now)
 	}
 
 	logger := log.New(stderr, "[ton-mesh connect] ", log.LstdFlags)
@@ -847,6 +873,7 @@ func cmdStatus(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	ctrlURL := fs.String("control", defaultControlURL, "Daemon control API base URL")
+	token := fs.String("token", "", "Control API bearer token (defaults to TON_MESH_CONTROL_TOKEN)")
 	asJSON := fs.Bool("json", false, "Output raw JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -855,7 +882,7 @@ func cmdStatus(args []string, stdout, stderr io.Writer) error {
 	base := normalizeControlURL(*ctrlURL)
 	client := &http.Client{Timeout: 5 * time.Second}
 
-	resp, err := client.Get(base + "/v1/status")
+	resp, err := doControlRequest(client, http.MethodGet, base+"/v1/status", resolveControlToken(*token))
 	if err != nil {
 		return fmt.Errorf("query %s/v1/status: %w", base, err)
 	}
@@ -883,12 +910,30 @@ func cmdStatus(args []string, stdout, stderr io.Writer) error {
 	fmt.Fprintf(stdout, "  ADNL ID:         %s\n", st.ADNLID)
 	fmt.Fprintf(stdout, "  Mesh IP:         %s\n", st.MeshIP)
 	fmt.Fprintf(stdout, "  Transport:       %s\n", fallbackDash(st.Transport))
+	if st.EnablePQC {
+		fmt.Fprintf(stdout, "  Handshake:       hybrid PQC (X25519 + ML-KEM-768 + Ed25519)\n")
+	}
 	fmt.Fprintf(stdout, "  Listen Addr:     %s\n", fallbackNone(st.ListenAddr, "relay-only"))
 	fmt.Fprintf(stdout, "  Control Addr:    %s\n", fallbackNone(st.ControlAddr, "disabled"))
 	fmt.Fprintf(stdout, "  SOCKS5 Addr:     %s\n", fallbackNone(st.SOCKS5Addr, "disabled"))
 	fmt.Fprintf(stdout, "  DNS Addr:        %s\n", fallbackNone(st.DNSAddr, "disabled"))
 	fmt.Fprintf(stdout, "  Connected Peers: %d\n", st.ConnectedPeers)
 	fmt.Fprintf(stdout, "  Known Peers:     %d\n", st.KnownPeers)
+	if st.DeviceCertExpiresAt > 0 {
+		expTime := time.Unix(st.DeviceCertExpiresAt, 0).UTC()
+		rem := time.Until(expTime)
+		if st.DeviceCertTTLSeconds != nil {
+			rem = time.Duration(*st.DeviceCertTTLSeconds * float64(time.Second))
+		}
+		warn := ""
+		if rem <= 0 {
+			warn = " [EXPIRED]"
+		} else if rem < certExpiryWarnThreshold {
+			warn = " [WARNING: expires soon]"
+		}
+		fmt.Fprintf(stdout, "  Device Cert:     expires %s (%s remaining)%s\n",
+			expTime.Format(time.RFC3339), rem.Truncate(time.Second), warn)
+	}
 	if st.RelayPool != nil {
 		fmt.Fprintf(stdout, "  Active Relay:    %s (%d/%d healthy, %d failovers)\n",
 			fallbackNone(st.RelayPool.ActiveRelay, "none"),
@@ -905,6 +950,7 @@ func cmdPeers(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("peers", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	ctrlURL := fs.String("control", defaultControlURL, "Daemon control API base URL")
+	token := fs.String("token", "", "Control API bearer token (defaults to TON_MESH_CONTROL_TOKEN)")
 	asJSON := fs.Bool("json", false, "Output raw JSON")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -913,7 +959,7 @@ func cmdPeers(args []string, stdout, stderr io.Writer) error {
 	base := normalizeControlURL(*ctrlURL)
 	client := &http.Client{Timeout: 5 * time.Second}
 
-	resp, err := client.Get(base + "/v1/peers")
+	resp, err := doControlRequest(client, http.MethodGet, base+"/v1/peers", resolveControlToken(*token))
 	if err != nil {
 		return fmt.Errorf("query %s/v1/peers: %w", base, err)
 	}
@@ -962,20 +1008,39 @@ func cmdPeers(args []string, stdout, stderr io.Writer) error {
 	return tw.Flush()
 }
 
+type pingSeqResult struct {
+	Seq   int     `json:"seq"`
+	RTTMs float64 `json:"rtt_ms,omitempty"`
+	Error string  `json:"error,omitempty"`
+}
+
+type pingSummaryJSON struct {
+	Target        string          `json:"target"`
+	ADNLID        string          `json:"adnl_id,omitempty"`
+	Sent          int             `json:"sent"`
+	Received      int             `json:"received"`
+	PacketLossPct float64         `json:"packet_loss_pct"`
+	MinRTTMs      float64         `json:"min_rtt_ms,omitempty"`
+	AvgRTTMs      float64         `json:"avg_rtt_ms,omitempty"`
+	MaxRTTMs      float64         `json:"max_rtt_ms,omitempty"`
+	Results       []pingSeqResult `json:"results"`
+}
+
 func cmdPing(args []string, stdout, stderr io.Writer) error {
-	// Allow flags after positional target.
-	reordered := reorderFlagsBeforePositional(args)
+	reordered := reorderFlagsBeforePositional(args, map[string]bool{"json": true})
 
 	fs := flag.NewFlagSet("ping", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	count := fs.Int("count", 4, "Number of encrypted mesh pings to send")
 	ctrlURL := fs.String("control", defaultControlURL, "Daemon control API base URL")
+	token := fs.String("token", "", "Control API bearer token (defaults to TON_MESH_CONTROL_TOKEN)")
+	asJSON := fs.Bool("json", false, "Output JSON ping summary")
 	if err := fs.Parse(reordered); err != nil {
 		return err
 	}
 
 	if fs.NArg() < 1 {
-		return errors.New("usage: ton-mesh ping <name-or-adnl> [--count 4] [--control http://127.0.0.1:19444]")
+		return errors.New("usage: ton-mesh ping <name-or-adnl> [--count 4] [--control http://127.0.0.1:19444] [--token ...] [--json]")
 	}
 	if *count <= 0 {
 		return errors.New("--count must be >= 1")
@@ -983,6 +1048,7 @@ func cmdPing(args []string, stdout, stderr io.Writer) error {
 
 	target := fs.Arg(0)
 	base := normalizeControlURL(*ctrlURL)
+	authToken := resolveControlToken(*token)
 	client := &http.Client{Timeout: 12 * time.Second}
 
 	var (
@@ -992,28 +1058,40 @@ func cmdPing(args []string, stdout, stderr io.Writer) error {
 		maxRTT   = 0.0
 		sumRTT   = 0.0
 		lastID   string
+		results  = make([]pingSeqResult, 0, *count)
 	)
 
-	fmt.Fprintf(stdout, "PING %s via %s:\n", target, base)
+	if !*asJSON {
+		fmt.Fprintf(stdout, "PING %s via %s:\n", target, base)
+	}
 	for i := 1; i <= *count; i++ {
 		sent++
 		reqURL := base + "/v1/ping?target=" + url.QueryEscape(target)
-		resp, err := client.Post(reqURL, "application/json", nil)
+		resp, err := doControlRequest(client, http.MethodPost, reqURL, authToken)
 		if err != nil {
-			fmt.Fprintf(stdout, "  seq=%d error: %v\n", i, err)
+			results = append(results, pingSeqResult{Seq: i, Error: err.Error()})
+			if !*asJSON {
+				fmt.Fprintf(stdout, "  seq=%d error: %v\n", i, err)
+			}
 			continue
 		}
 		if resp.StatusCode != http.StatusOK {
 			apiErr := readHTTPError(resp)
 			_ = resp.Body.Close()
-			fmt.Fprintf(stdout, "  seq=%d error: %v\n", i, apiErr)
+			results = append(results, pingSeqResult{Seq: i, Error: apiErr.Error()})
+			if !*asJSON {
+				fmt.Fprintf(stdout, "  seq=%d error: %v\n", i, apiErr)
+			}
 			continue
 		}
 		var pr daemon.PingResponse
 		err = json.NewDecoder(resp.Body).Decode(&pr)
 		_ = resp.Body.Close()
 		if err != nil {
-			fmt.Fprintf(stdout, "  seq=%d decode error: %v\n", i, err)
+			results = append(results, pingSeqResult{Seq: i, Error: err.Error()})
+			if !*asJSON {
+				fmt.Fprintf(stdout, "  seq=%d decode error: %v\n", i, err)
+			}
 			continue
 		}
 
@@ -1026,14 +1104,40 @@ func cmdPing(args []string, stdout, stderr io.Writer) error {
 		if pr.RTTMs > maxRTT {
 			maxRTT = pr.RTTMs
 		}
+		results = append(results, pingSeqResult{Seq: i, RTTMs: pr.RTTMs})
 
-		fmt.Fprintf(stdout, "  pong from %s (%s): seq=%d rtt=%.2fms\n", target, shortHex(pr.ADNLID), i, pr.RTTMs)
+		if !*asJSON {
+			fmt.Fprintf(stdout, "  pong from %s (%s): seq=%d rtt=%.2fms\n", target, shortHex(pr.ADNLID), i, pr.RTTMs)
+		}
 		if i < *count {
 			time.Sleep(250 * time.Millisecond)
 		}
 	}
 
 	lossPct := float64(sent-received) / float64(sent) * 100.0
+	if *asJSON {
+		summary := pingSummaryJSON{
+			Target:        target,
+			ADNLID:        lastID,
+			Sent:          sent,
+			Received:      received,
+			PacketLossPct: lossPct,
+			Results:       results,
+		}
+		if received > 0 {
+			summary.MinRTTMs = minRTT
+			summary.AvgRTTMs = sumRTT / float64(received)
+			summary.MaxRTTMs = maxRTT
+		}
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(summary)
+		if received == 0 {
+			return fmt.Errorf("all %d pings to %q failed", sent, target)
+		}
+		return nil
+	}
+
 	fmt.Fprintf(stdout, "\n--- %s (%s) ping statistics ---\n", target, shortHex(lastID))
 	fmt.Fprintf(stdout, "%d transmitted, %d received, %.0f%% packet loss\n", sent, received, lossPct)
 	if received > 0 {
@@ -1044,16 +1148,20 @@ func cmdPing(args []string, stdout, stderr io.Writer) error {
 }
 
 func cmdRelay(args []string, stdout, stderr io.Writer) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return runRelay(ctx, args, stdout, stderr, nil)
+}
+
+func runRelay(ctx context.Context, args []string, stdout, stderr io.Writer, onReady func(relayAddr, metricsAddr string)) error {
 	fs := flag.NewFlagSet("relay", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	listenAddr := fs.String("listen", defaultRelayListen, "TCP listen address for zero-knowledge relay")
+	metricsAddr := fs.String("metrics-addr", "", "Optional HTTP listen address for /healthz, /v1/stats, and /metrics")
 	statsInterval := fs.Duration("stats-interval", 30*time.Second, "Periodic stats logging interval (0 to disable)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	srv := relay.NewServer(*listenAddr)
 	if err := srv.Start(ctx); err != nil {
@@ -1061,7 +1169,23 @@ func cmdRelay(args []string, stdout, stderr io.Writer) error {
 	}
 	defer func() { _ = srv.Close() }()
 
+	boundMetrics := ""
+	if addr := strings.TrimSpace(*metricsAddr); addr != "" {
+		var err error
+		boundMetrics, err = srv.StartMetrics(ctx, addr)
+		if err != nil {
+			return err
+		}
+	}
+
+	if onReady != nil {
+		onReady(srv.Addr(), boundMetrics)
+	}
+
 	fmt.Fprintf(stdout, "ton-mesh zero-knowledge relay listening on %s\n", srv.Addr())
+	if boundMetrics != "" {
+		fmt.Fprintf(stdout, "  Metrics/Health: http://%s (/healthz, /v1/stats, /metrics)\n", boundMetrics)
+	}
 	fmt.Fprintf(stdout, "Press Ctrl+C to stop.\n")
 
 	if *statsInterval > 0 {
@@ -1140,7 +1264,59 @@ func readHTTPError(resp *http.Response) error {
 	return fmt.Errorf("HTTP %d: %s", resp.StatusCode, msg)
 }
 
-func reorderFlagsBeforePositional(args []string) []string {
+func resolveControlToken(flagToken string) string {
+	if t := strings.TrimSpace(flagToken); t != "" {
+		return t
+	}
+	return strings.TrimSpace(os.Getenv("TON_MESH_CONTROL_TOKEN"))
+}
+
+func doControlRequest(client *http.Client, method, reqURL, token string) (*http.Response, error) {
+	req, err := http.NewRequest(method, reqURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	if method == http.MethodPost {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	return client.Do(req)
+}
+
+func warnIfCertExpiringSoon(w io.Writer, path string, cert *auth.DeviceCert, now time.Time) {
+	if cert == nil || w == nil {
+		return
+	}
+	rem := time.Unix(cert.ExpiresAt, 0).UTC().Sub(now)
+	if rem < certExpiryWarnThreshold {
+		fmt.Fprintf(w, "warning: device cert %q expires in %s (at %s); renew with `ton-mesh login`\n",
+			path, rem.Truncate(time.Second), time.Unix(cert.ExpiresAt, 0).UTC().Format(time.RFC3339))
+	}
+}
+
+func filterStaticACLWithoutNFTs(st *acl.StaticACL, peerNFTs map[types.ADNLID]acl.PeerNFTBinding) (*acl.StaticACL, int) {
+	peers, err := st.ListPeers(context.Background())
+	if err != nil {
+		return nil, 0
+	}
+	out := acl.NewStaticACL()
+	kept := 0
+	for _, p := range peers {
+		if p == nil {
+			continue
+		}
+		if _, hasNFT := peerNFTs[p.ADNLID]; hasNFT {
+			continue
+		}
+		out.AllowPeer(p)
+		kept++
+	}
+	return out, kept
+}
+
+func reorderFlagsBeforePositional(args []string, boolFlags map[string]bool) []string {
 	var flags, positional []string
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -1150,7 +1326,14 @@ func reorderFlagsBeforePositional(args []string) []string {
 		}
 		if strings.HasPrefix(arg, "-") && arg != "-" {
 			flags = append(flags, arg)
-			if !strings.Contains(arg, "=") && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+			name := strings.TrimLeft(arg, "-")
+			if eq := strings.IndexByte(name, '='); eq >= 0 {
+				continue
+			}
+			if boolFlags[name] {
+				continue
+			}
+			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
 				flags = append(flags, args[i+1])
 				i++
 			}

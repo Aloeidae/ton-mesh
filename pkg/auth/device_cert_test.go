@@ -18,6 +18,9 @@ import (
 
 	"github.com/Aloeidae/ton-mesh/pkg/types"
 	"github.com/xssnick/tonutils-go/address"
+	"github.com/xssnick/tonutils-go/tlb"
+	"github.com/xssnick/tonutils-go/ton/wallet"
+	"github.com/xssnick/tonutils-go/tvm/cell"
 )
 
 func makeAddr(b byte) string {
@@ -217,6 +220,7 @@ func TestLoginServerEndToEnd(t *testing.T) {
 		Timestamp:     now.Unix(),
 		Payload:       challenge.Payload,
 		Signature:     base64.StdEncoding.EncodeToString(make([]byte, ed25519.SignatureSize)),
+		CSRFToken:     challenge.CSRFToken,
 	})
 	badResp, err := http.Post(srv.URL()+"/api/complete", "application/json", bytes.NewReader(badBody))
 	if err != nil {
@@ -239,6 +243,7 @@ func TestLoginServerEndToEnd(t *testing.T) {
 		Timestamp:     signedCert.Timestamp,
 		Payload:       signedCert.Payload,
 		Signature:     signedCert.Signature,
+		CSRFToken:     challenge.CSRFToken,
 	})
 	goodResp, err := http.Post(srv.URL()+"/api/complete", "application/json", bytes.NewReader(goodBody))
 	if err != nil {
@@ -263,5 +268,216 @@ func TestLoginServerEndToEnd(t *testing.T) {
 	}
 	if savedCert.Signature != signedCert.Signature {
 		t.Fatalf("saved signature mismatch")
+	}
+}
+
+func makeWalletStateInitB64(t *testing.T, pub ed25519.PublicKey, version wallet.VersionConfig, subwallet uint32) (*address.Address, string) {
+	t.Helper()
+	si, err := wallet.GetStateInit(pub, version, subwallet)
+	if err != nil {
+		t.Fatalf("wallet.GetStateInit: %v", err)
+	}
+	siCell, err := tlb.ToCell(si)
+	if err != nil {
+		t.Fatalf("tlb.ToCell: %v", err)
+	}
+	addr := address.NewAddress(0, 0, siCell.Hash()).Bounce(true).Testnet(false)
+	return addr, base64.StdEncoding.EncodeToString(siCell.ToBOC())
+}
+
+func TestVerifyWalletStateInitV4R2W5AndRejections(t *testing.T) {
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+
+	v4Addr, v4B64 := makeWalletStateInitB64(t, pub, wallet.V4R2, wallet.DefaultSubwallet)
+	gotPub, ver, err := VerifyWalletStateInit(v4Addr, v4B64)
+	if err != nil {
+		t.Fatalf("VerifyWalletStateInit V4R2: %v", err)
+	}
+	if ver != wallet.V4R2 || !bytes.Equal(gotPub, pub) {
+		t.Fatalf("V4R2 mismatch: ver=%v pubMatch=%v", ver, bytes.Equal(gotPub, pub))
+	}
+
+	w5Cfg := wallet.ConfigV5R1Final{NetworkGlobalID: wallet.MainnetGlobalID, Workchain: 0}
+	w5Addr, w5B64 := makeWalletStateInitB64(t, pub, w5Cfg, 0)
+	gotW5Pub, w5Ver, err := VerifyWalletStateInit(w5Addr, w5B64)
+	if err != nil {
+		t.Fatalf("VerifyWalletStateInit W5: %v", err)
+	}
+	if w5Ver != wallet.V5R1Final || !bytes.Equal(gotW5Pub, pub) {
+		t.Fatalf("W5 mismatch: ver=%v pubMatch=%v", w5Ver, bytes.Equal(gotW5Pub, pub))
+	}
+
+	// Reject mismatched address hash.
+	otherAddr := address.NewAddress(0, 0, bytes.Repeat([]byte{0x99}, 32))
+	if _, _, err := VerifyWalletStateInit(otherAddr, v4B64); !errors.Is(err, ErrInvalidWalletStateInit) {
+		t.Fatalf("expected ErrInvalidWalletStateInit on address mismatch, got %v", err)
+	}
+
+	// Reject unknown contract code even when hash matches address.
+	customSI := &tlb.StateInit{
+		Code: cell.BeginCell().MustStoreUInt(0xdeadbeef, 32).EndCell(),
+		Data: cell.BeginCell().MustStoreSlice(pub, 256).EndCell(),
+	}
+	customCell, _ := tlb.ToCell(customSI)
+	customAddr := address.NewAddress(0, 0, customCell.Hash())
+	customB64 := base64.StdEncoding.EncodeToString(customCell.ToBOC())
+	if _, _, err := VerifyWalletStateInit(customAddr, customB64); !errors.Is(err, ErrInvalidWalletStateInit) {
+		t.Fatalf("expected ErrInvalidWalletStateInit on unknown code, got %v", err)
+	}
+
+	// Reject W5 with signature authentication disabled (bit 0 = 0).
+	w5Raw, _ := base64.StdEncoding.DecodeString(w5B64)
+	w5Cell, _ := cell.FromBOC(w5Raw)
+	var w5SI tlb.StateInit
+	_ = tlb.LoadFromCell(&w5SI, w5Cell.BeginParse())
+	disabledData := cell.BeginCell().
+		MustStoreBoolBit(false).
+		MustStoreUInt(0, 32).
+		MustStoreUInt(0, 32).
+		MustStoreSlice(pub, 256).
+		MustStoreDict(nil).
+		EndCell()
+	disabledSI := &tlb.StateInit{Code: w5SI.Code, Data: disabledData}
+	disabledCell, _ := tlb.ToCell(disabledSI)
+	disabledAddr := address.NewAddress(0, 0, disabledCell.Hash())
+	disabledB64 := base64.StdEncoding.EncodeToString(disabledCell.ToBOC())
+	if _, _, err := VerifyWalletStateInit(disabledAddr, disabledB64); !errors.Is(err, ErrInvalidWalletStateInit) {
+		t.Fatalf("expected ErrInvalidWalletStateInit on W5 signature disabled, got %v", err)
+	}
+}
+
+func TestLoginServerHardeningAndStateInitPubKeyExtraction(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	walletPub, walletPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	w5Cfg := wallet.ConfigV5R1Final{NetworkGlobalID: wallet.MainnetGlobalID, Workchain: 0}
+	w5Addr, w5StateInit := makeWalletStateInitB64(t, walletPub, w5Cfg, 0)
+	meshAddr := makeAddr(0x52)
+	nftAddr := makeAddr(0x53)
+	deviceID := makeADNL(0x54)
+	outPath := filepath.Join(t.TempDir(), "device-cert.json")
+
+	srv, err := NewLoginServer(LoginServerConfig{
+		ListenAddr:     "127.0.0.1:0",
+		MeshContract:   meshAddr,
+		DeviceADNLID:   deviceID,
+		NFTItemAddress: nftAddr,
+		TTL:            24 * time.Hour,
+		OutPath:        outPath,
+		Clock:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewLoginServer: %v", err)
+	}
+	if err := srv.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	ch := srv.Challenge()
+	signedCert, err := SignTonProofV2DeviceCert(walletPriv, w5Addr.String(), meshAddr, deviceID, nftAddr, srv.Addr(), now.Unix(), ch.ExpiresAt)
+	if err != nil {
+		t.Fatalf("SignTonProofV2DeviceCert: %v", err)
+	}
+
+	client := &http.Client{Timeout: 3 * time.Second}
+
+	// Reject non-JSON Content-Type.
+	reqPlain, _ := http.NewRequest(http.MethodPost, srv.URL()+"/api/complete", bytes.NewReader([]byte(`{}`)))
+	reqPlain.Header.Set("Content-Type", "text/plain")
+	respPlain, err := client.Do(reqPlain)
+	if err != nil {
+		t.Fatalf("POST text/plain: %v", err)
+	}
+	_ = respPlain.Body.Close()
+	if respPlain.StatusCode != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 for text/plain, got %d", respPlain.StatusCode)
+	}
+
+	// Reject cross-origin Origin header.
+	reqEvilOrigin, _ := http.NewRequest(http.MethodPost, srv.URL()+"/api/complete", bytes.NewReader([]byte(`{}`)))
+	reqEvilOrigin.Header.Set("Content-Type", "application/json")
+	reqEvilOrigin.Header.Set("Origin", "https://evil.example")
+	respEvilOrigin, err := client.Do(reqEvilOrigin)
+	if err != nil {
+		t.Fatalf("POST evil origin: %v", err)
+	}
+	_ = respEvilOrigin.Body.Close()
+	if respEvilOrigin.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for evil origin, got %d", respEvilOrigin.StatusCode)
+	}
+
+	// Reject different loopback port Origin header.
+	reqWrongPort, _ := http.NewRequest(http.MethodPost, srv.URL()+"/api/complete", bytes.NewReader([]byte(`{}`)))
+	reqWrongPort.Header.Set("Content-Type", "application/json")
+	reqWrongPort.Header.Set("Origin", "http://127.0.0.1:9999")
+	respWrongPort, err := client.Do(reqWrongPort)
+	if err != nil {
+		t.Fatalf("POST wrong port origin: %v", err)
+	}
+	_ = respWrongPort.Body.Close()
+	if respWrongPort.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for wrong port origin, got %d", respWrongPort.StatusCode)
+	}
+
+	// Reject missing CSRF token.
+	noCSRFBody, _ := json.Marshal(loginCompleteRequest{
+		WalletAddress:   w5Addr.String(),
+		WalletStateInit: w5StateInit,
+		Domain:          signedCert.Domain,
+		Timestamp:       signedCert.Timestamp,
+		Payload:         signedCert.Payload,
+		Signature:       signedCert.Signature,
+	})
+	respNoCSRF, err := http.Post(srv.URL()+"/api/complete", "application/json", bytes.NewReader(noCSRFBody))
+	if err != nil {
+		t.Fatalf("POST no CSRF: %v", err)
+	}
+	_ = respNoCSRF.Body.Close()
+	if respNoCSRF.StatusCode != http.StatusForbidden {
+		t.Fatalf("expected 403 for missing CSRF token, got %d", respNoCSRF.StatusCode)
+	}
+
+	// Succeed with empty WalletPubKey by extracting pubkey from W5 WalletStateInit.
+	okBody, _ := json.Marshal(loginCompleteRequest{
+		WalletAddress:   w5Addr.String(),
+		WalletPubKey:    "",
+		WalletStateInit: w5StateInit,
+		Domain:          signedCert.Domain,
+		Timestamp:       signedCert.Timestamp,
+		Payload:         signedCert.Payload,
+		Signature:       signedCert.Signature,
+		CSRFToken:       ch.CSRFToken,
+	})
+	reqOK, _ := http.NewRequest(http.MethodPost, srv.URL()+"/api/complete", bytes.NewReader(okBody))
+	reqOK.Header.Set("Content-Type", "application/json")
+	reqOK.Header.Set("Origin", srv.URL())
+	reqOK.Header.Set("X-Ton-Mesh-CSRF", ch.CSRFToken)
+	respOK, err := client.Do(reqOK)
+	if err != nil {
+		t.Fatalf("POST valid W5 state_init: %v", err)
+	}
+	_ = respOK.Body.Close()
+	if respOK.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on valid W5 state_init, got %d", respOK.StatusCode)
+	}
+
+	gotCert, err := srv.Wait(ctx)
+	if err != nil {
+		t.Fatalf("Wait: %v", err)
+	}
+	if gotCert.WalletPubKey != hex.EncodeToString(walletPub) {
+		t.Fatalf("extracted pubkey mismatch: got %s, want %s", gotCert.WalletPubKey, hex.EncodeToString(walletPub))
+	}
+	if gotCert.WalletStateInit != w5StateInit {
+		t.Fatalf("expected wallet_state_init preserved in DeviceCert")
 	}
 }

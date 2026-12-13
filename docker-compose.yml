@@ -3,9 +3,15 @@ services:
     build: .
     image: ton-mesh:latest
     container_name: ton-mesh-relay
-    command: ["relay", "--listen", "0.0.0.0:19445"]
+    command: ["relay", "--listen", "0.0.0.0:19445", "--metrics-addr", "127.0.0.1:19447"]
     ports:
       - "19445:19445/tcp"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:19447/healthz >/dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
     restart: unless-stopped
     read_only: true
     security_opt:
@@ -18,6 +24,12 @@ services:
     command: ["bootstrap", "--listen", "0.0.0.0:19446"]
     ports:
       - "19446:19446/tcp"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:19446/healthz >/dev/null 2>&1 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
     restart: unless-stopped
     read_only: true
     security_opt:
@@ -32,8 +44,10 @@ services:
   #   container_name: ton-mesh-node
   #   command: ["up", "--config", "/etc/ton-mesh/ton-mesh.yaml"]
   #   depends_on:
-  #     - ton-mesh-relay
-  #     - ton-mesh-bootstrap
+  #     ton-mesh-relay:
+  #       condition: service_healthy
+  #     ton-mesh-bootstrap:
+  #       condition: service_healthy
   #   ports:
   #     - "19443:19443/tcp"
   #     - "19443:19443/udp"
@@ -41,6 +55,12 @@ services:
   #   volumes:
   #     - ./config:/etc/ton-mesh:ro
   #     - ./data:/var/lib/ton-mesh
+  #   healthcheck:
+  #     test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:19444/healthz >/dev/null 2>&1 || exit 1"]
+  #     interval: 15s
+  #     timeout: 5s
+  #     retries: 3
+  #     start_period: 10s
   #   # Uncomment for native Linux TUN L3 mode with tun.auto_configure: true:
   #   # cap_add:
   #   #   - NET_ADMIN

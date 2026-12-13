@@ -5,10 +5,13 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -24,10 +27,11 @@ const (
 )
 
 type RelayStats struct {
-	RegisteredPeers int
-	ActiveSessions  int64
-	TotalSessions   uint64
-	BytesRelayed    uint64
+	RegisteredPeers int     `json:"registered_peers"`
+	ActiveSessions  int64   `json:"active_sessions"`
+	TotalSessions   uint64  `json:"total_sessions"`
+	BytesRelayed    uint64  `json:"bytes_relayed"`
+	UptimeSeconds   float64 `json:"uptime_seconds"`
 }
 
 type registeredPeer struct {
@@ -61,16 +65,19 @@ type Server struct {
 	maxPendingPerPeer int
 	maxTotalPending   int
 
-	mu       sync.Mutex
-	acl      types.ACLProvider
-	ln       net.Listener
-	started  bool
-	closed   bool
-	cancel   context.CancelFunc
-	peers    map[types.ADNLID]*registeredPeer
-	pending  map[uint64]*pendingSession
-	active   map[net.Conn]struct{}
-	wg       sync.WaitGroup
+	mu         sync.Mutex
+	acl        types.ACLProvider
+	ln         net.Listener
+	metricsLn  net.Listener
+	metricsSrv *http.Server
+	started    bool
+	startedAt  time.Time
+	closed     bool
+	cancel     context.CancelFunc
+	peers      map[types.ADNLID]*registeredPeer
+	pending    map[uint64]*pendingSession
+	active     map[net.Conn]struct{}
+	wg         sync.WaitGroup
 
 	activeSessions atomic.Int64
 	totalSessions  atomic.Uint64
@@ -138,6 +145,7 @@ func (s *Server) Start(ctx context.Context) error {
 	s.ln = ln
 	s.cancel = cancel
 	s.started = true
+	s.startedAt = time.Now().UTC()
 	s.mu.Unlock()
 
 	s.wg.Add(1)
@@ -168,14 +176,112 @@ func (s *Server) Addr() string {
 func (s *Server) Stats() RelayStats {
 	s.mu.Lock()
 	regPeers := len(s.peers)
+	startedAt := s.startedAt
 	s.mu.Unlock()
+
+	var uptime float64
+	if !startedAt.IsZero() {
+		uptime = time.Since(startedAt).Seconds()
+	}
 
 	return RelayStats{
 		RegisteredPeers: regPeers,
 		ActiveSessions:  s.activeSessions.Load(),
 		TotalSessions:   s.totalSessions.Load(),
 		BytesRelayed:    s.bytesRelayed.Load(),
+		UptimeSeconds:   uptime,
 	}
+}
+
+func (s *Server) MetricsHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok\n"))
+	})
+	mux.HandleFunc("/v1/stats", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(s.Stats())
+	})
+	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		st := s.Stats()
+		var b strings.Builder
+		b.WriteString("# HELP ton_mesh_relay_registered_peers Currently registered relay peers.\n")
+		b.WriteString("# TYPE ton_mesh_relay_registered_peers gauge\n")
+		fmt.Fprintf(&b, "ton_mesh_relay_registered_peers %d\n", st.RegisteredPeers)
+		b.WriteString("# HELP ton_mesh_relay_active_sessions Currently active bridged relay sessions.\n")
+		b.WriteString("# TYPE ton_mesh_relay_active_sessions gauge\n")
+		fmt.Fprintf(&b, "ton_mesh_relay_active_sessions %d\n", st.ActiveSessions)
+		b.WriteString("# HELP ton_mesh_relay_total_sessions Total bridged relay sessions served.\n")
+		b.WriteString("# TYPE ton_mesh_relay_total_sessions counter\n")
+		fmt.Fprintf(&b, "ton_mesh_relay_total_sessions %d\n", st.TotalSessions)
+		b.WriteString("# HELP ton_mesh_relay_bytes_relayed Total encrypted bytes relayed.\n")
+		b.WriteString("# TYPE ton_mesh_relay_bytes_relayed counter\n")
+		fmt.Fprintf(&b, "ton_mesh_relay_bytes_relayed %d\n", st.BytesRelayed)
+		b.WriteString("# HELP ton_mesh_relay_uptime_seconds Relay server uptime in seconds.\n")
+		b.WriteString("# TYPE ton_mesh_relay_uptime_seconds gauge\n")
+		fmt.Fprintf(&b, "ton_mesh_relay_uptime_seconds %.3f\n", st.UptimeSeconds)
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(b.String()))
+	})
+	return mux
+}
+
+func (s *Server) StartMetrics(ctx context.Context, listenAddr string) (string, error) {
+	addr := strings.TrimSpace(listenAddr)
+	if addr == "" {
+		return "", nil
+	}
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "tcp", addr)
+	if err != nil {
+		return "", fmt.Errorf("relay: listen metrics %s: %w", addr, err)
+	}
+	srv := &http.Server{
+		Handler:           s.MetricsHandler(),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = ln.Close()
+		return "", errors.New("relay: server closed")
+	}
+	s.metricsLn = ln
+	s.metricsSrv = srv
+	s.mu.Unlock()
+
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		_ = srv.Serve(ln)
+	}()
+	return ln.Addr().String(), nil
+}
+
+func (s *Server) MetricsAddr() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.metricsLn == nil {
+		return ""
+	}
+	return s.metricsLn.Addr().String()
 }
 
 func (s *Server) Close() error {
@@ -186,6 +292,8 @@ func (s *Server) Close() error {
 	}
 	s.closed = true
 	ln := s.ln
+	metricsSrv := s.metricsSrv
+	metricsLn := s.metricsLn
 	cancel := s.cancel
 
 	peers := make([]*registeredPeer, 0, len(s.peers))
@@ -206,6 +314,13 @@ func (s *Server) Close() error {
 		cancel()
 	}
 	var err error
+	if metricsSrv != nil {
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_ = metricsSrv.Shutdown(shutCtx)
+		shutCancel()
+	} else if metricsLn != nil {
+		_ = metricsLn.Close()
+	}
 	if ln != nil {
 		err = ln.Close()
 	}

@@ -524,8 +524,15 @@ func TestCLICertSignAndLogin(t *testing.T) {
 		"timestamp":      signed.Timestamp,
 		"payload":        signed.Payload,
 		"signature":      signed.Signature,
+		"csrf_token":     ch.CSRFToken,
 	})
-	postResp, err := http.Post(loginURL+"/api/complete", "application/json", bytes.NewReader(reqBody))
+	postReq, err := http.NewRequest(http.MethodPost, loginURL+"/api/complete", bytes.NewReader(reqBody))
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	postReq.Header.Set("Content-Type", "application/json")
+	postReq.Header.Set("X-Ton-Mesh-CSRF", ch.CSRFToken)
+	postResp, err := http.DefaultClient.Do(postReq)
 	if err != nil || postResp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /api/complete: resp=%v err=%v", postResp, err)
 	}

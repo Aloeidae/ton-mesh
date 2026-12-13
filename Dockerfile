@@ -7,7 +7,7 @@ RUN go mod download
 
 COPY . .
 
-ARG VERSION=0.3.0
+ARG VERSION=0.4.0
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w -X main.appVersion=${VERSION}" -o /out/ton-mesh ./cmd/ton-mesh
 
 FROM alpine:3.21

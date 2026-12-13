@@ -172,6 +172,11 @@ func (d *Daemon) handleMetrics(w http.ResponseWriter, r *http.Request) {
 	b.WriteString("# HELP ton_mesh_uptime_seconds Daemon uptime in seconds.\n")
 	b.WriteString("# TYPE ton_mesh_uptime_seconds gauge\n")
 	fmt.Fprintf(&b, "ton_mesh_uptime_seconds %.3f\n", st.UptimeSeconds)
+	if st.DeviceCertTTLSeconds != nil {
+		b.WriteString("# HELP ton_mesh_device_cert_expiry_seconds Seconds until the local DeviceCert expires.\n")
+		b.WriteString("# TYPE ton_mesh_device_cert_expiry_seconds gauge\n")
+		fmt.Fprintf(&b, "ton_mesh_device_cert_expiry_seconds %.0f\n", *st.DeviceCertTTLSeconds)
+	}
 	b.WriteString("# HELP ton_mesh_peer_bytes_tx Total plaintext bytes sent to peer.\n")
 	b.WriteString("# TYPE ton_mesh_peer_bytes_tx counter\n")
 	b.WriteString("# HELP ton_mesh_peer_bytes_rx Total plaintext bytes received from peer.\n")

@@ -2,13 +2,18 @@ package auth
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/subtle"
 	_ "embed"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -34,15 +39,18 @@ type LoginChallenge struct {
 	ExpiresAt      int64  `json:"expires_at"`
 	Payload        string `json:"payload"`
 	ManifestURL    string `json:"manifest_url"`
+	CSRFToken      string `json:"csrf_token"`
 }
 
 type loginCompleteRequest struct {
-	WalletAddress string `json:"wallet_address"`
-	WalletPubKey  string `json:"wallet_pubkey"`
-	Domain        string `json:"domain"`
-	Timestamp     int64  `json:"timestamp"`
-	Payload       string `json:"payload"`
-	Signature     string `json:"signature"`
+	WalletAddress   string `json:"wallet_address"`
+	WalletPubKey    string `json:"wallet_pubkey"`
+	WalletStateInit string `json:"wallet_state_init,omitempty"`
+	Domain          string `json:"domain"`
+	Timestamp       int64  `json:"timestamp"`
+	Payload         string `json:"payload"`
+	Signature       string `json:"signature"`
+	CSRFToken       string `json:"csrf_token,omitempty"`
 }
 
 type LoginServerConfig struct {
@@ -104,6 +112,11 @@ func NewLoginServer(cfg LoginServerConfig) (*LoginServer, error) {
 		return nil, err
 	}
 
+	var csrfRaw [32]byte
+	if _, err := io.ReadFull(rand.Reader, csrfRaw[:]); err != nil {
+		return nil, fmt.Errorf("auth: generate login csrf token: %w", err)
+	}
+
 	cfg.MeshContract = canonMesh
 	cfg.NFTItemAddress = canonNFT
 
@@ -117,6 +130,7 @@ func NewLoginServer(cfg LoginServerConfig) (*LoginServer, error) {
 			ExpiresAt:      expiresAt,
 			Payload:        payload,
 			ManifestURL:    cfg.ManifestURL,
+			CSRFToken:      hex.EncodeToString(csrfRaw[:]),
 		},
 		doneCh: make(chan *DeviceCert, 1),
 	}
@@ -202,8 +216,14 @@ func (s *LoginServer) handleIndex(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if !isAllowedLoopbackHost(r.Host) {
+		http.Error(w, "forbidden host", http.StatusForbidden)
+		return
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
 	_, _ = w.Write(loginPageHTML)
 }
 
@@ -212,14 +232,34 @@ func (s *LoginServer) handleChallenge(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	if !isAllowedLoopbackHost(r.Host) {
+		writeLoginJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "forbidden host"})
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	_ = json.NewEncoder(w).Encode(s.challenge)
 }
 
 func (s *LoginServer) handleComplete(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeLoginJSON(w, http.StatusMethodNotAllowed, map[string]any{"ok": false, "error": "method not allowed"})
+		return
+	}
+	if !isAllowedLoopbackHost(r.Host) {
+		writeLoginJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "forbidden host"})
+		return
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		if !isAllowedLoopbackOrigin(origin, s.Addr()) {
+			writeLoginJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "forbidden origin"})
+			return
+		}
+	}
+	mediaType, _, ctErr := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if ctErr != nil || mediaType != "application/json" {
+		writeLoginJSON(w, http.StatusUnsupportedMediaType, map[string]any{"ok": false, "error": "Content-Type must be application/json"})
 		return
 	}
 
@@ -238,35 +278,67 @@ func (s *LoginServer) handleComplete(w http.ResponseWriter, r *http.Request) {
 		writeLoginJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "invalid JSON payload"})
 		return
 	}
+
+	hdrToken := strings.TrimSpace(r.Header.Get("X-Ton-Mesh-CSRF"))
+	bodyToken := strings.TrimSpace(req.CSRFToken)
+	csrfToken := bodyToken
+	if csrfToken == "" {
+		csrfToken = hdrToken
+	}
+	if hdrToken != "" && bodyToken != "" && subtle.ConstantTimeCompare([]byte(hdrToken), []byte(bodyToken)) != 1 {
+		writeLoginJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "mismatched session CSRF token"})
+		return
+	}
+	if subtle.ConstantTimeCompare([]byte(csrfToken), []byte(s.challenge.CSRFToken)) != 1 {
+		writeLoginJSON(w, http.StatusForbidden, map[string]any{"ok": false, "error": "invalid or missing session CSRF token"})
+		return
+	}
+
 	if req.Payload != s.challenge.Payload {
 		writeLoginJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "signed payload does not match challenge"})
 		return
 	}
 
-	canonWallet, _, err := CanonicalTONAddress(req.WalletAddress)
+	canonWallet, parsedWallet, err := CanonicalTONAddress(req.WalletAddress)
 	if err != nil {
 		writeLoginJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": fmt.Sprintf("invalid wallet address: %v", err)})
 		return
 	}
 
+	walletPubHex := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(req.WalletPubKey)), "0x")
+	walletStateInit := strings.TrimSpace(req.WalletStateInit)
+	if walletPubHex == "" && walletStateInit != "" {
+		extractedPub, _, err := VerifyWalletStateInit(parsedWallet, walletStateInit)
+		if err != nil {
+			writeLoginJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": fmt.Sprintf("extract wallet public key from state_init: %v", err)})
+			return
+		}
+		walletPubHex = hex.EncodeToString(extractedPub)
+	}
+
 	cert := &DeviceCert{
-		Version:        DeviceCertVersion,
-		ProofType:      ProofTypeTonProofV2,
-		MeshContract:   s.challenge.MeshContract,
-		DeviceADNLID:   s.challenge.DeviceADNLID,
-		NFTItemAddress: s.challenge.NFTItemAddress,
-		WalletAddress:  canonWallet,
-		WalletPubKey:   strings.TrimPrefix(strings.ToLower(strings.TrimSpace(req.WalletPubKey)), "0x"),
-		IssuedAt:       req.Timestamp,
-		ExpiresAt:      s.challenge.ExpiresAt,
-		Domain:         strings.TrimSpace(req.Domain),
-		Timestamp:      req.Timestamp,
-		Payload:        req.Payload,
-		Signature:      strings.TrimSpace(req.Signature),
+		Version:         DeviceCertVersion,
+		ProofType:       ProofTypeTonProofV2,
+		MeshContract:    s.challenge.MeshContract,
+		DeviceADNLID:    s.challenge.DeviceADNLID,
+		NFTItemAddress:  s.challenge.NFTItemAddress,
+		WalletAddress:   canonWallet,
+		WalletPubKey:    walletPubHex,
+		WalletStateInit: walletStateInit,
+		IssuedAt:        req.Timestamp,
+		ExpiresAt:       s.challenge.ExpiresAt,
+		Domain:          strings.TrimSpace(req.Domain),
+		Timestamp:       req.Timestamp,
+		Payload:         req.Payload,
+		Signature:       strings.TrimSpace(req.Signature),
 	}
 
 	if err := cert.VerifyCrypto(s.clock().UTC(), s.challenge.MeshContract, s.cfg.DeviceADNLID); err != nil {
 		writeLoginJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": fmt.Sprintf("certificate verification failed: %v", err)})
+		return
+	}
+	if _, err := cert.MarshalJSONBytes(); err != nil {
+		writeLoginJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": fmt.Sprintf("certificate exceeds size limit: %v", err)})
 		return
 	}
 
@@ -299,9 +371,46 @@ func (s *LoginServer) handleComplete(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+func isAllowedLoopbackHost(rawHost string) bool {
+	h := strings.TrimSpace(rawHost)
+	if h == "" {
+		return false
+	}
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		h = host
+	} else {
+		h = strings.TrimPrefix(strings.TrimSuffix(h, "]"), "[")
+	}
+	switch strings.ToLower(h) {
+	case "127.0.0.1", "localhost", "::1":
+		return true
+	default:
+		return false
+	}
+}
+
+func isAllowedLoopbackOrigin(origin, listenAddr string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || u.Scheme != "http" || u.Host == "" {
+		return false
+	}
+	if !isAllowedLoopbackHost(u.Host) {
+		return false
+	}
+	if listenAddr != "" {
+		if _, srvPort, err := net.SplitHostPort(listenAddr); err == nil && srvPort != "" {
+			if u.Port() != srvPort {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func writeLoginJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)
 }

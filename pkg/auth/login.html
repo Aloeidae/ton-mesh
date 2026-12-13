@@ -4,18 +4,71 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>ton-mesh Wallet Login</title>
-  <script src="https://unpkg.com/@tonconnect/ui@2.0.9/dist/tonconnect-ui.min.js"></script>
   <style>
     :root {
+      color-scheme: light dark;
+      --bg: #f6f8fa;
+      --surface: #ffffff;
+      --surface-subtle: #f1f4f8;
+      --border: #d0d7de;
+      --border-strong: #8c959f;
+      --text: #1f2328;
+      --muted: #59636e;
+      --accent: #0077cc;
+      --accent-soft: rgba(0, 119, 204, 0.1);
+      --ok: #1a7f37;
+      --ok-bg: rgba(26, 127, 55, 0.08);
+      --ok-border: rgba(26, 127, 55, 0.35);
+      --err: #cf222e;
+      --err-bg: rgba(207, 34, 46, 0.08);
+      --err-border: rgba(207, 34, 46, 0.35);
+      --info-bg: rgba(0, 119, 204, 0.08);
+      --info-border: rgba(0, 119, 204, 0.35);
+      --shadow: 0 1px 2px rgba(31, 35, 40, 0.06), 0 8px 24px rgba(31, 35, 40, 0.06);
+    }
+    :root[data-theme="dark"] {
       color-scheme: dark;
       --bg: #0b1017;
-      --card: #121a24;
-      --border: #223042;
+      --surface: #121a24;
+      --surface-subtle: #0d141d;
+      --border: #243244;
+      --border-strong: #3a4d66;
       --text: #e6edf3;
       --muted: #8b9bb0;
-      --accent: #0098ea;
-      --ok: #2ea043;
+      --accent: #38a6ff;
+      --accent-soft: rgba(56, 166, 255, 0.14);
+      --ok: #3fb950;
+      --ok-bg: rgba(63, 185, 80, 0.12);
+      --ok-border: rgba(63, 185, 80, 0.4);
       --err: #f85149;
+      --err-bg: rgba(248, 81, 73, 0.12);
+      --err-border: rgba(248, 81, 73, 0.4);
+      --info-bg: rgba(56, 166, 255, 0.12);
+      --info-border: rgba(56, 166, 255, 0.4);
+      --shadow: 0 2px 12px rgba(0, 0, 0, 0.35);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root:not([data-theme="light"]) {
+        color-scheme: dark;
+        --bg: #0b1017;
+        --surface: #121a24;
+        --surface-subtle: #0d141d;
+        --border: #243244;
+        --border-strong: #3a4d66;
+        --text: #e6edf3;
+        --muted: #8b9bb0;
+        --accent: #38a6ff;
+        --accent-soft: rgba(56, 166, 255, 0.14);
+        --ok: #3fb950;
+        --ok-bg: rgba(63, 185, 80, 0.12);
+        --ok-border: rgba(63, 185, 80, 0.4);
+        --err: #f85149;
+        --err-bg: rgba(248, 81, 73, 0.12);
+        --err-border: rgba(248, 81, 73, 0.4);
+        --info-bg: rgba(56, 166, 255, 0.12);
+        --info-border: rgba(56, 166, 255, 0.4);
+        --shadow: 0 2px 12px rgba(0, 0, 0, 0.35);
+      }
     }
     * { box-sizing: border-box; }
     body {
@@ -26,21 +79,56 @@
       justify-content: center;
       background: var(--bg);
       color: var(--text);
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      padding: 24px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      padding: 24px 16px;
     }
     .card {
       width: 100%;
-      max-width: 560px;
-      background: var(--card);
+      max-width: 600px;
+      background: var(--surface);
       border: 1px solid var(--border);
-      border-radius: 14px;
+      border-radius: 12px;
       padding: 28px;
+      box-shadow: var(--shadow);
+    }
+    .header {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 16px;
+      margin-bottom: 12px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .brand svg {
+      width: 28px;
+      height: 28px;
+      flex-shrink: 0;
     }
     h1 {
-      margin: 0 0 8px 0;
-      font-size: 22px;
+      margin: 0;
+      font-size: 20px;
       font-weight: 600;
+      letter-spacing: -0.01em;
+      line-height: 1.25;
+    }
+    .theme-btn {
+      appearance: none;
+      background: var(--surface-subtle);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 6px 10px;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .theme-btn:hover {
+      border-color: var(--border-strong);
     }
     p.sub {
       margin: 0 0 20px 0;
@@ -48,109 +136,366 @@
       font-size: 14px;
       line-height: 1.5;
     }
-    .details {
-      background: #0d141d;
+    p.sub code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12.5px;
+      background: var(--surface-subtle);
       border: 1px solid var(--border);
-      border-radius: 10px;
+      border-radius: 4px;
+      padding: 1px 5px;
+    }
+    .steps {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 8px;
+      margin-bottom: 20px;
+    }
+    .step {
+      border-top: 2px solid var(--border);
+      padding-top: 8px;
+      color: var(--muted);
+      font-size: 12px;
+      transition: border-color 0.15s ease, color 0.15s ease;
+    }
+    .step .step-num {
+      font-weight: 600;
+      display: block;
+      margin-bottom: 2px;
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .step.active {
+      border-top-color: var(--accent);
+      color: var(--text);
+    }
+    .step.active .step-num {
+      color: var(--accent);
+    }
+    .step.done {
+      border-top-color: var(--ok);
+      color: var(--text);
+    }
+    .step.done .step-num {
+      color: var(--ok);
+    }
+    .details {
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: 8px;
       padding: 14px 16px;
-      margin-bottom: 22px;
+      margin-bottom: 20px;
       font-size: 13px;
     }
     .row {
-      margin-bottom: 10px;
+      padding: 8px 0;
+      border-bottom: 1px solid var(--border);
+    }
+    .row:first-child {
+      padding-top: 0;
     }
     .row:last-child {
-      margin-bottom: 0;
+      padding-bottom: 0;
+      border-bottom: 0;
+    }
+    .row-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 3px;
     }
     .label {
       color: var(--muted);
       font-size: 11px;
+      font-weight: 600;
       text-transform: uppercase;
       letter-spacing: 0.04em;
-      margin-bottom: 3px;
+    }
+    .copy-btn {
+      appearance: none;
+      background: transparent;
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 2px 7px;
+      font-size: 11px;
+      cursor: pointer;
+    }
+    .copy-btn:hover {
+      color: var(--text);
+      border-color: var(--border-strong);
     }
     .val {
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12.5px;
       word-break: break-all;
       color: var(--text);
+      line-height: 1.4;
     }
-    .connect-wrap {
+    .actions {
       display: flex;
-      justify-content: center;
-      margin: 18px 0;
+      flex-direction: column;
+      align-items: center;
+      gap: 12px;
+      margin: 20px 0 8px 0;
+    }
+    .retry-btn {
+      appearance: none;
+      background: transparent;
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 14px;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .retry-btn:hover:not(:disabled) {
+      color: var(--text);
+      border-color: var(--border-strong);
+    }
+    .retry-btn:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
     }
     .status {
       margin-top: 16px;
       padding: 12px 14px;
       border-radius: 8px;
-      font-size: 14px;
+      font-size: 13.5px;
       line-height: 1.45;
       display: none;
+      word-break: break-word;
     }
     .status.info {
       display: block;
-      background: rgba(0, 152, 234, 0.12);
-      border: 1px solid rgba(0, 152, 234, 0.4);
-      color: #8fd4ff;
+      background: var(--info-bg);
+      border: 1px solid var(--info-border);
+      color: var(--text);
     }
     .status.ok {
       display: block;
-      background: rgba(46, 160, 67, 0.14);
-      border: 1px solid rgba(46, 160, 67, 0.45);
-      color: #7ee787;
+      background: var(--ok-bg);
+      border: 1px solid var(--ok-border);
+      color: var(--ok);
     }
     .status.err {
       display: block;
-      background: rgba(248, 81, 73, 0.14);
-      border: 1px solid rgba(248, 81, 73, 0.45);
-      color: #ffa198;
+      background: var(--err-bg);
+      border: 1px solid var(--err-border);
+      color: var(--err);
+    }
+    .footer {
+      margin-top: 18px;
+      padding-top: 12px;
+      border-top: 1px solid var(--border);
+      color: var(--muted);
+      font-size: 12px;
+      line-height: 1.45;
     }
   </style>
 </head>
 <body>
   <div class="card">
-    <h1>Authorize Device for ton-mesh</h1>
+    <div class="header">
+      <div class="brand">
+        <svg viewBox="0 0 64 64" fill="none" aria-hidden="true">
+          <rect x="4" y="4" width="56" height="56" rx="14" stroke="currentColor" stroke-width="3" opacity="0.22" />
+          <path d="M32 14L48 26L32 50L16 26L32 14Z" stroke="#0098ea" stroke-width="3.5" stroke-linejoin="round" />
+          <path d="M32 14V50M16 26H48" stroke="#0098ea" stroke-width="2.5" stroke-linecap="round" opacity="0.6" />
+        </svg>
+        <h1>Authorize Device for ton-mesh</h1>
+      </div>
+      <button type="button" class="theme-btn" id="theme-toggle" aria-label="Toggle color theme">Theme</button>
+    </div>
+
     <p class="sub">
-      Connect your TON wallet to sign a TonConnect v2 <code>ton_proof</code> binding this device ADNL key to your TEP-62 NFT. No transaction or gas fee is required.
+      Connect your TON wallet to sign an off-chain TonConnect v2 <code>ton_proof</code> binding this device ADNL key to your TEP-62 NFT. No transaction or gas fee is sent.
     </p>
+
+    <div class="steps" aria-label="Authorization progress">
+      <div class="step active" id="step-1">
+        <span class="step-num">Step 1</span>
+        Connect Wallet
+      </div>
+      <div class="step" id="step-2">
+        <span class="step-num">Step 2</span>
+        Sign ton_proof
+      </div>
+      <div class="step" id="step-3">
+        <span class="step-num">Step 3</span>
+        Verified
+      </div>
+    </div>
 
     <div class="details">
       <div class="row">
-        <div class="label">Device ADNL ID</div>
+        <div class="row-head">
+          <div class="label">Device ADNL ID</div>
+          <button type="button" class="copy-btn" data-copy-target="device-adnl">Copy</button>
+        </div>
         <div class="val" id="device-adnl">Loading...</div>
       </div>
       <div class="row">
-        <div class="label">MeshACL Contract</div>
+        <div class="row-head">
+          <div class="label">MeshACL Contract</div>
+          <button type="button" class="copy-btn" data-copy-target="mesh-contract">Copy</button>
+        </div>
         <div class="val" id="mesh-contract">Loading...</div>
       </div>
       <div class="row">
-        <div class="label">NFT Item Address</div>
+        <div class="row-head">
+          <div class="label">NFT Item Address</div>
+          <button type="button" class="copy-btn" data-copy-target="nft-item">Copy</button>
+        </div>
         <div class="val" id="nft-item">Loading...</div>
       </div>
       <div class="row">
-        <div class="label">Certificate Expires (UTC)</div>
+        <div class="row-head">
+          <div class="label">Certificate Expires (UTC)</div>
+        </div>
         <div class="val" id="expires-at">Loading...</div>
       </div>
     </div>
 
-    <div class="connect-wrap">
+    <div class="actions">
       <div id="ton-connect-btn"></div>
+      <button type="button" class="retry-btn" id="retry-btn" disabled>Disconnect &amp; Retry</button>
     </div>
 
-    <div class="status" id="status"></div>
+    <div class="status" id="status" role="status" aria-live="polite"></div>
+
+    <div class="footer">
+      Local loopback session only. Your wallet signs a deterministic payload bound to this device key and MeshACL contract.
+    </div>
   </div>
 
   <script>
+    (function initTheme() {
+      const root = document.documentElement;
+      const btn = document.getElementById("theme-toggle");
+      const storageKey = "ton-mesh-login-theme";
+
+      function effectiveTheme() {
+        const explicit = root.getAttribute("data-theme");
+        if (explicit === "dark" || explicit === "light") return explicit;
+        return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      }
+
+      function applyTheme(theme) {
+        if (theme === "dark" || theme === "light") {
+          root.setAttribute("data-theme", theme);
+        } else {
+          root.removeAttribute("data-theme");
+        }
+        const active = effectiveTheme();
+        btn.textContent = active === "dark" ? "Light Mode" : "Dark Mode";
+      }
+
+      try {
+        const saved = localStorage.getItem(storageKey);
+        applyTheme(saved === "dark" || saved === "light" ? saved : "");
+      } catch (_) {
+        applyTheme("");
+      }
+
+      btn.addEventListener("click", () => {
+        const next = effectiveTheme() === "dark" ? "light" : "dark";
+        try { localStorage.setItem(storageKey, next); } catch (_) {}
+        applyTheme(next);
+      });
+    })();
+
+    (function initCopyButtons() {
+      document.querySelectorAll(".copy-btn").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const targetId = btn.getAttribute("data-copy-target");
+          const el = targetId ? document.getElementById(targetId) : null;
+          const val = el ? el.textContent.trim() : "";
+          if (!val || val === "Loading...") return;
+          try {
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              await navigator.clipboard.writeText(val);
+            } else {
+              const ta = document.createElement("textarea");
+              ta.value = val;
+              ta.style.position = "fixed";
+              ta.style.opacity = "0";
+              document.body.appendChild(ta);
+              ta.select();
+              document.execCommand("copy");
+              document.body.removeChild(ta);
+            }
+            const orig = btn.textContent;
+            btn.textContent = "Copied";
+            setTimeout(() => { btn.textContent = orig; }, 1400);
+          } catch (_) {}
+        });
+      });
+    })();
+
+    function loadScript(src) {
+      return new Promise((resolve, reject) => {
+        const s = document.createElement("script");
+        s.src = src;
+        s.async = true;
+        s.onload = () => resolve();
+        s.onerror = () => reject(new Error("Failed to load " + src));
+        document.head.appendChild(s);
+      });
+    }
+
+    async function ensureTonConnectUI() {
+      if (window.TON_CONNECT_UI && window.TON_CONNECT_UI.TonConnectUI) {
+        return window.TON_CONNECT_UI.TonConnectUI;
+      }
+      const urls = [
+        "https://unpkg.com/@tonconnect/ui@2.0.9/dist/tonconnect-ui.min.js",
+        "https://cdn.jsdelivr.net/npm/@tonconnect/ui@2.0.9/dist/tonconnect-ui.min.js"
+      ];
+      let lastErr;
+      for (const u of urls) {
+        try {
+          await loadScript(u);
+          if (window.TON_CONNECT_UI && window.TON_CONNECT_UI.TonConnectUI) {
+            return window.TON_CONNECT_UI.TonConnectUI;
+          }
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+      throw lastErr || new Error("Unable to load @tonconnect/ui from unpkg or jsdelivr.");
+    }
+
     (async function () {
       const statusEl = document.getElementById("status");
+      const retryBtn = document.getElementById("retry-btn");
+      const step1 = document.getElementById("step-1");
+      const step2 = document.getElementById("step-2");
+      const step3 = document.getElementById("step-3");
+
       function setStatus(kind, msg) {
         statusEl.className = "status " + kind;
         statusEl.textContent = msg;
       }
 
+      function setStep(activeIdx) {
+        const steps = [step1, step2, step3];
+        steps.forEach((el, idx) => {
+          const n = idx + 1;
+          el.className = "step";
+          if (n < activeIdx || activeIdx === 4) {
+            el.classList.add("done");
+          } else if (n === activeIdx) {
+            el.classList.add("active");
+          }
+        });
+      }
+
       let challenge;
       try {
-        const res = await fetch("/api/challenge");
+        const res = await fetch("/api/challenge", { cache: "no-store" });
         if (!res.ok) throw new Error("Failed to load login challenge: HTTP " + res.status);
         challenge = await res.json();
       } catch (err) {
@@ -163,54 +508,101 @@
       document.getElementById("nft-item").textContent = challenge.nft_item_address;
       document.getElementById("expires-at").textContent = new Date(challenge.expires_at * 1000).toISOString();
 
-      if (!window.TON_CONNECT_UI || !window.TON_CONNECT_UI.TonConnectUI) {
-        setStatus("err", "Failed to load @tonconnect/ui script. Check internet access and reload.");
+      let TonConnectUI;
+      try {
+        TonConnectUI = await ensureTonConnectUI();
+      } catch (err) {
+        setStatus("err", "Failed to load @tonconnect/ui script (unpkg + jsdelivr fallback). Check internet access and reload.");
         return;
       }
 
-      const tonConnectUI = new TON_CONNECT_UI.TonConnectUI({
+      const tonConnectUI = new TonConnectUI({
         manifestUrl: challenge.manifest_url,
         buttonRootId: "ton-connect-btn"
       });
 
-      // Clear stale wallet session so the wallet prompts for a fresh ton_proof signature.
+      function armTonProof() {
+        tonConnectUI.setConnectRequestParameters({
+          state: "ready",
+          value: { tonProof: challenge.payload }
+        });
+      }
+
+      // Wait for saved TonConnect session restoration before checking connected state.
+      try {
+        await tonConnectUI.connectionRestored;
+      } catch (_) {}
+
       if (tonConnectUI.connected) {
+        setStatus("info", "Clearing previous wallet session so your wallet prompts for a fresh ton_proof signature...");
         try { await tonConnectUI.disconnect(); } catch (_) {}
       }
 
-      tonConnectUI.setConnectRequestParameters({
-        state: "ready",
-        value: { tonProof: challenge.payload }
-      });
+      armTonProof();
+      retryBtn.disabled = false;
+      setStep(1);
 
       let completed = false;
-      tonConnectUI.onStatusChange(async (wallet) => {
-        if (completed || !wallet) return;
+      let busy = false;
 
+      retryBtn.addEventListener("click", async () => {
+        if (completed || busy) return;
+        busy = true;
+        retryBtn.disabled = true;
+        setStep(1);
+        setStatus("info", "Disconnecting wallet session...");
+        try {
+          if (tonConnectUI.connected) {
+            await tonConnectUI.disconnect();
+          }
+        } catch (_) {}
+        armTonProof();
+        busy = false;
+        retryBtn.disabled = false;
+        setStatus("info", "Session cleared. Click Connect Wallet to sign a fresh ton_proof.");
+      });
+
+      tonConnectUI.onStatusChange(async (wallet) => {
+        if (completed) return;
+        if (!wallet) {
+          setStep(1);
+          return;
+        }
+
+        setStep(2);
         const proofItem = wallet.connectItems && wallet.connectItems.tonProof;
         if (!proofItem || !("proof" in proofItem)) {
-          setStatus("err", "Wallet connected without a ton_proof signature. Disconnect and try again.");
-          return;
-        }
-        const proof = proofItem.proof;
-        const pubkey = wallet.account && wallet.account.publicKey;
-        if (!pubkey) {
-          setStatus("err", "Wallet did not provide an Ed25519 public key.");
+          setStatus("err", "Wallet connected without a ton_proof signature. Click Disconnect & Retry and approve the signature prompt.");
           return;
         }
 
+        const proof = proofItem.proof;
+        const pubkey = (wallet.account && wallet.account.publicKey) || "";
+        const stateInit = (wallet.account && wallet.account.walletStateInit) || "";
+        if (!pubkey && !stateInit) {
+          setStatus("err", "Wallet did not provide an Ed25519 public key or walletStateInit.");
+          return;
+        }
+
+        busy = true;
+        retryBtn.disabled = true;
         setStatus("info", "Verifying ton_proof signature locally...");
         try {
           const resp = await fetch("/api/complete", {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers: {
+              "Content-Type": "application/json",
+              "X-Ton-Mesh-CSRF": challenge.csrf_token
+            },
             body: JSON.stringify({
               wallet_address: wallet.account.address,
               wallet_pubkey: pubkey,
+              wallet_state_init: stateInit,
               domain: proof.domain && proof.domain.value ? proof.domain.value : "",
               timestamp: proof.timestamp,
               payload: proof.payload,
-              signature: proof.signature
+              signature: proof.signature,
+              csrf_token: challenge.csrf_token
             })
           });
           const data = await resp.json();
@@ -218,9 +610,13 @@
             throw new Error(data.error || ("Verification failed: HTTP " + resp.status));
           }
           completed = true;
+          setStep(4);
           setStatus("ok", "Device certificate verified and saved to " + data.out_path + ". You can close this tab.");
         } catch (err) {
           setStatus("err", err.message || String(err));
+          retryBtn.disabled = false;
+        } finally {
+          busy = false;
         }
       });
     })();

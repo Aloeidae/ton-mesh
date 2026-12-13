@@ -742,7 +742,7 @@ func (n *Node) getOrDialSession(ctx context.Context, target types.ADNLID) (*peer
 		}
 		if dec != nil && dec.Allowed {
 			peerInfo = dec.Peer
-		} else if dec != nil && dec.NeedsCert && n.cfg.DeviceCert != nil {
+		} else if dec != nil && dec.NeedsCert {
 			// Defer peer cert verification to ClientHandshakeWithCert.
 			peerInfo = dec.Peer
 		} else {

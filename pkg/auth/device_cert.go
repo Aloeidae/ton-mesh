@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
@@ -18,6 +19,9 @@ import (
 
 	"github.com/Aloeidae/ton-mesh/pkg/types"
 	"github.com/xssnick/tonutils-go/address"
+	"github.com/xssnick/tonutils-go/tlb"
+	"github.com/xssnick/tonutils-go/ton/wallet"
+	"github.com/xssnick/tonutils-go/tvm/cell"
 )
 
 const (
@@ -47,8 +51,9 @@ var (
 	ErrCertInvalidAddress   = errors.New("auth: invalid TON address in device certificate")
 	ErrCertInvalidPubKey    = errors.New("auth: invalid wallet Ed25519 public key")
 	ErrCertInvalidSignature = errors.New("auth: invalid device certificate signature")
-	ErrCertInvalidPayload   = errors.New("auth: invalid ton_proof_v2 payload binding")
-	ErrCertInvalidDomain    = errors.New("auth: missing ton_proof_v2 domain")
+	ErrCertInvalidPayload     = errors.New("auth: invalid ton_proof_v2 payload binding")
+	ErrCertInvalidDomain      = errors.New("auth: missing ton_proof_v2 domain")
+	ErrInvalidWalletStateInit = errors.New("auth: invalid wallet state_init")
 )
 
 // CertACLProvider extends ACL evaluation with an optional peer-presented DeviceCert.
@@ -63,10 +68,11 @@ type DeviceCert struct {
 	MeshContract   string `json:"mesh_contract"`
 	DeviceADNLID   string `json:"device_adnl_id"`
 	NFTItemAddress string `json:"nft_item_address"`
-	WalletAddress  string `json:"wallet_address"`
-	WalletPubKey   string `json:"wallet_pubkey"`
-	IssuedAt       int64  `json:"issued_at"`
-	ExpiresAt      int64  `json:"expires_at"`
+	WalletAddress   string `json:"wallet_address"`
+	WalletPubKey    string `json:"wallet_pubkey"`
+	WalletStateInit string `json:"wallet_state_init,omitempty"`
+	IssuedAt        int64  `json:"issued_at"`
+	ExpiresAt       int64  `json:"expires_at"`
 
 	Domain    string `json:"domain,omitempty"`
 	Timestamp int64  `json:"timestamp,omitempty"`
@@ -368,6 +374,96 @@ func (c *DeviceCert) ParsedMeshContractAddress() (*address.Address, error) {
 		return nil, fmt.Errorf("%w: mesh_contract: %v", ErrCertInvalidAddress, err)
 	}
 	return addr, nil
+}
+
+func isSupportedWalletVersion(ver wallet.Version) bool {
+	switch ver {
+	case wallet.V1R1, wallet.V1R2, wallet.V1R3,
+		wallet.V2R1, wallet.V2R2,
+		wallet.V3R1, wallet.V3R2,
+		wallet.V4R1, wallet.V4R2,
+		wallet.V5R1Beta, wallet.V5R1Final:
+		return true
+	default:
+		return false
+	}
+}
+
+func decodeBase64BOC(raw string) ([]byte, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, errors.New("empty base64 BOC")
+	}
+	for _, enc := range []*base64.Encoding{
+		base64.StdEncoding,
+		base64.RawStdEncoding,
+		base64.URLEncoding,
+		base64.RawURLEncoding,
+	} {
+		if b, err := enc.DecodeString(s); err == nil && len(b) > 0 {
+			return b, nil
+		}
+	}
+	return nil, errors.New("invalid base64 encoding")
+}
+
+// VerifyWalletStateInit verifies a base64 StateInit BOC against walletAddr and extracts the wallet Ed25519 pubkey.
+func VerifyWalletStateInit(walletAddr *address.Address, stateInitB64 string) (ed25519.PublicKey, wallet.Version, error) {
+	if walletAddr == nil || walletAddr.IsAddrNone() || len(walletAddr.Data()) != 32 {
+		return nil, wallet.Unknown, fmt.Errorf("%w: invalid wallet address", ErrCertInvalidAddress)
+	}
+	boc, err := decodeBase64BOC(stateInitB64)
+	if err != nil {
+		return nil, wallet.Unknown, fmt.Errorf("%w: %v", ErrInvalidWalletStateInit, err)
+	}
+	if len(boc) > MaxDeviceCertBytes {
+		return nil, wallet.Unknown, fmt.Errorf("%w: BOC exceeds %d bytes", ErrInvalidWalletStateInit, MaxDeviceCertBytes)
+	}
+
+	siCell, err := cell.FromBOC(boc)
+	if err != nil {
+		return nil, wallet.Unknown, fmt.Errorf("%w: parse BOC: %v", ErrInvalidWalletStateInit, err)
+	}
+	if !bytes.Equal(siCell.Hash(), walletAddr.Data()) {
+		return nil, wallet.Unknown, fmt.Errorf("%w: state_init hash does not match wallet address", ErrInvalidWalletStateInit)
+	}
+
+	var si tlb.StateInit
+	if err := tlb.LoadFromCell(&si, siCell.BeginParse()); err != nil {
+		return nil, wallet.Unknown, fmt.Errorf("%w: unpack StateInit: %v", ErrInvalidWalletStateInit, err)
+	}
+	if si.Code == nil || si.Data == nil {
+		return nil, wallet.Unknown, fmt.Errorf("%w: missing code or data cell", ErrInvalidWalletStateInit)
+	}
+
+	ver := wallet.GetWalletVersion(&tlb.Account{
+		IsActive: true,
+		State:    &tlb.AccountState{AccountStorage: tlb.AccountStorage{Status: tlb.AccountStatusActive}},
+		Code:     si.Code,
+	})
+	if !isSupportedWalletVersion(ver) {
+		return nil, ver, fmt.Errorf("%w: unsupported wallet code version %s", ErrInvalidWalletStateInit, ver.String())
+	}
+
+	// W5 (V5R1Final) stores is_signature_allowed as bit 0 of the data cell.
+	if ver == wallet.V5R1Final {
+		sigAllowed, err := si.Data.BeginParse().LoadBoolBit()
+		if err != nil {
+			return nil, ver, fmt.Errorf("%w: parse W5 signature flag: %v", ErrInvalidWalletStateInit, err)
+		}
+		if !sigAllowed {
+			return nil, ver, fmt.Errorf("%w: W5 external signature disabled", ErrInvalidWalletStateInit)
+		}
+	}
+
+	pub, err := wallet.ParsePubKeyFromData(ver, si.Data)
+	if err != nil {
+		return nil, ver, fmt.Errorf("%w: parse pubkey for %s: %v", ErrInvalidWalletStateInit, ver.String(), err)
+	}
+	if len(pub) != ed25519.PublicKeySize {
+		return nil, ver, fmt.Errorf("%w: invalid pubkey length %d", ErrInvalidWalletStateInit, len(pub))
+	}
+	return ed25519.PublicKey(append([]byte(nil), pub...)), ver, nil
 }
 
 // VerifyCrypto validates format, expiry, mesh/device bindings, and the Ed25519 signature.

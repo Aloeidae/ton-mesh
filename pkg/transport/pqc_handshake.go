@@ -115,6 +115,10 @@ func ClientHandshakePQCWithCert(
 	initVer := HandshakeVersionPQC
 	if len(certWire) > 0 {
 		initVer |= handshakeFlagDeviceCert
+	} else if _, ok := acl.(auth.CertACLProvider); ok {
+		// Advertise cert capability with certLen=0 so DeviceCert-only responders can still send their cert.
+		initVer |= handshakeFlagDeviceCert
+		certWire = []byte{0, 0}
 	}
 	initHdr := helloMsg{
 		version: initVer,

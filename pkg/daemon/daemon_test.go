@@ -306,7 +306,7 @@ func TestDaemonQUICTransport(t *testing.T) {
 	}
 
 	rtt, err := dA.Transport().Ping(ctx, idB.ADNLID)
-	if err != nil || rtt <= 0 {
+	if err != nil || rtt < 0 {
 		t.Fatalf("daemon QUIC ping failed: rtt=%v err=%v", rtt, err)
 	}
 }

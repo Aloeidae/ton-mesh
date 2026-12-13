@@ -294,6 +294,20 @@ initToRespKey = keyMat[0..32]    // Initiator TX, Responder RX
 respToInitKey = keyMat[32..64]   // Responder TX, Initiator RX
 ```
 
+### 4.3b Hybrid Post-Quantum Handshake (v2 ML-KEM-768, `pkg/transport/pqc_handshake.go`)
+When `--pqc` or `enable_pqc: true` is enabled, `version` uses `0x02` (optionally OR'd with `0x80` for `DeviceCert`):
+1. **Initiator -> Responder**: `helloMsg (129B) || ekBytes (1184B ML-KEM-768 encapsulation key) || optional DeviceCert`
+2. **Responder -> Initiator**: `helloMsg (129B) || kemCT (1088B ML-KEM-768 ciphertext) || optional DeviceCert || respSig (64B)`
+   - `respDigest = SHA256("ton-mesh-handshake-v2-pqc-resp" || initBytes || respBytes)`
+3. **Initiator -> Responder**: `0x02 (1B) || initSig (64B)`
+   - `initDigest = SHA256("ton-mesh-handshake-v2-pqc-init" || initBytes || respBytes || respSig)`
+4. **Key Derivation**:
+   ```text
+   ikm            = x25519Shared (32B) || mlkemShared (32B)
+   transcriptHash = SHA256("ton-mesh-keys-v2-pqc" || initBytes || respBytes || respSig || initSig)
+   keyMat[0..64]  = HKDF-SHA256(ikm, salt = transcriptHash, info = "ton-mesh-aead-keys-v2-pqc", L = 64)
+   ```
+
 ### 4.4 ChaCha20-Poly1305 AEAD Frame Wire Format (`pkg/transport/cipher.go`)
 - `MaxFramePlaintext = 32,768` bytes (`32 KiB`); AEAD tag overhead = `16` bytes.
 - **Wire Frame**:
@@ -361,6 +375,8 @@ Timeouts: `defaultHandshakeTimeout = 10s`, `defaultAcceptTimeout = 15s`, `maxTim
 | `0x05` | `MsgIncoming` | Relay -> Target | Notify target over control channel of pending dial |
 | `0x06` | `MsgAccept` | Target -> Relay | Accept pending `session_id` on a new data connection |
 | `0x07` | `MsgBridged` | Relay -> Both | Bridge active; raw bidirectional TCP splicing begins |
+| `0x08` | `MsgPing` | Client -> Relay | Health probe carrying an 8-byte nonce (`[0x08][nonce 8B]`) |
+| `0x09` | `MsgPong` | Relay -> Client | Echoed 8-byte probe nonce (`[0x09][nonce 8B]`) |
 
 ### Packet Layouts
 

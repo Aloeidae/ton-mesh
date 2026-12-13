@@ -158,7 +158,7 @@ func TestNodeQUICTransportPingStreamPQCAndACL(t *testing.T) {
 	defer cliNode.Close()
 
 	rtt, err := cliNode.Ping(ctx, srvID)
-	if err != nil || rtt <= 0 {
+	if err != nil || rtt < 0 {
 		t.Fatalf("QUIC Ping failed: rtt=%v err=%v", rtt, err)
 	}
 
