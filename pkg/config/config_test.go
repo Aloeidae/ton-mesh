@@ -280,3 +280,67 @@ func TestConfigBlindSaltRoundTripAndPrecedence(t *testing.T) {
 		t.Fatalf("salt fields did not round-trip: acl=%q mesh=%q", loaded.ACL.BlindSalt, loaded.MeshSalt)
 	}
 }
+
+func TestConfigTransportAndNFTBindings(t *testing.T) {
+	peerID, _ := identity.Generate()
+	validAddr := "0:1111111111111111111111111111111111111111111111111111111111111111"
+	itemAddr := "0:2222222222222222222222222222222222222222222222222222222222222222"
+	ownerAddr := "0:3333333333333333333333333333333333333333333333333333333333333333"
+
+	cfg := DefaultConfig("n1.mesh.ton", "mesh.ton")
+	cfg.Transport = TransportQUIC
+	cfg.ACL.Mode = ACLModeTONContract
+	cfg.ACL.ContractAddress = validAddr
+	cfg.ACL.NFTCollection = validAddr
+	cfg.ACL.AllowedPeers = []StaticPeerConfig{
+		{
+			ADNLID:      peerID.ADNLID.Hex(),
+			Name:        "nft-holder.mesh.ton",
+			NFTItemAddr: itemAddr,
+			NFTOwner:    ownerAddr,
+		},
+	}
+
+	path := filepath.Join(t.TempDir(), "quic-nft.yaml")
+	if err := Save(path, cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if loaded.Transport != TransportQUIC {
+		t.Fatalf("Transport = %q, want quic", loaded.Transport)
+	}
+	if loaded.ACL.NFTCollection != validAddr {
+		t.Fatalf("NFTCollection = %q, want %q", loaded.ACL.NFTCollection, validAddr)
+	}
+	bindings, err := loaded.ToPeerNFTBindings()
+	if err != nil {
+		t.Fatalf("ToPeerNFTBindings: %v", err)
+	}
+	got, ok := bindings[peerID.ADNLID]
+	if !ok || got.ItemAddress != itemAddr || got.OwnerAddress != ownerAddr {
+		t.Fatalf("unexpected NFT binding: %+v ok=%v", got, ok)
+	}
+
+	cfgBadTransport := DefaultConfig("n1.mesh.ton", "mesh.ton")
+	cfgBadTransport.Transport = "udp-raw"
+	if err := cfgBadTransport.Validate(); err == nil {
+		t.Fatalf("expected error for invalid transport")
+	}
+
+	cfgBadCol := DefaultConfig("n1.mesh.ton", "mesh.ton")
+	cfgBadCol.ACL.NFTCollection = "not-a-ton-address"
+	if err := cfgBadCol.Validate(); err == nil {
+		t.Fatalf("expected error for invalid nft_collection")
+	}
+
+	cfgOwnerWithoutItem := DefaultConfig("n1.mesh.ton", "mesh.ton")
+	cfgOwnerWithoutItem.ACL.AllowedPeers = []StaticPeerConfig{
+		{ADNLID: peerID.ADNLID.Hex(), NFTOwner: ownerAddr},
+	}
+	if err := cfgOwnerWithoutItem.Validate(); err == nil {
+		t.Fatalf("expected error when nft_owner is set without nft_item")
+	}
+}

@@ -23,12 +23,12 @@ Node identity, discovery, naming, and access control run on TON (ADNL, Kademlia 
 Traditional mesh VPNs rely on a central coordinator (SaaS or self-hosted) to distribute keys, assign IPs, and enforce ACLs. `ton-mesh` moves that control plane onto TON:
 
 - **Identity**: Standard Ed25519 keypair mapped to a 256-bit TON ADNL ID and a deterministic `10.69.0.0/16` overlay IP.
-- **Access Control**: On-chain `MeshACL` smart contract (Tolk 1.5) verified directly via TON liteservers, supporting whitelists, instant revocation, role bitmasks, expiration timestamps, NFT-gated modes, optional blinded peer IDs, and static local policies.
+- **Access Control**: On-chain `MeshACL` smart contract (Tolk 1.5) verified directly via TON liteservers, supporting whitelists, instant revocation, role bitmasks, expiration timestamps, live TEP-62 NFT ownership verification (`MODE_NFT_GATED`), optional blinded peer IDs, and static local policies.
 - **Discovery**: Self-signed peer endpoint records published to TON DHT, with an HTTP/UDP bootstrap directory option for private or LAN meshes.
-- **Transport**: Mutual-authenticated X25519 + Ed25519 handshake (with optional hybrid ML-KEM-768 post-quantum mode via `--pqc`), ChaCha20-Poly1305 AEAD framing with monotonic nonces, and `yamux` stream multiplexing.
-- **2-Command Tunnels**: Expose any local TCP service with `ton-mesh expose` and dial it with `ton-mesh connect`, reusing the full transport and ACL stack without writing a mesh config.
+- **Transport**: Mutual-authenticated X25519 + Ed25519 handshake (with optional hybrid ML-KEM-768 post-quantum mode via `--pqc`), ChaCha20-Poly1305 AEAD framing with monotonic nonces, and `yamux` stream multiplexing over TCP or QUIC (`--transport quic`).
+- **2-Command Tunnels**: Expose any local TCP service with `ton-mesh expose` and dial it with `ton-mesh connect`, reusing the full TCP/QUIC transport and ACL stack without writing a mesh config.
 - **NAT Traversal**: Optional zero-knowledge TCP relay (`ton-mesh relay`) that bridges peers behind symmetric NATs without seeing plaintext or session keys.
-- **Local Interfaces**: Built-in `.ton` / mesh UDP DNS responder, SOCKS5 proxy, TCP port forwarder, HTTP control API + `/metrics`, and L3 TUN router (in-memory + Linux `/dev/net/tun`) with source-IP anti-spoofing.
+- **Local Interfaces**: Built-in `.ton` / mesh UDP DNS responder, SOCKS5 proxy, TCP port forwarder, HTTP control API + `/metrics`, and L3 TUN router (in-memory + OS-native Linux `/dev/net/tun`, macOS `utun`, and Windows WinTun) with source-IP anti-spoofing.
 
 ---
 
@@ -42,7 +42,7 @@ Traditional mesh VPNs rely on a central coordinator (SaaS or self-hosted) to dis
 | **Discovery** | Central API | Central API | TON DHT + optional HTTP/UDP bootstrap |
 | **Naming** | MagicDNS (`*.ts.net`) | MagicDNS | `.ton` DNS (TEP-81) + local UDP DNS |
 | **NAT Relay** | DERP | DERP | Zero-knowledge TCP relay |
-| **Tunnel Crypto** | WireGuard (Noise_IK) | WireGuard (Noise_IK) | X25519 + Ed25519 + ChaCha20-Poly1305 + `yamux` |
+| **Tunnel Crypto** | WireGuard (Noise_IK) | WireGuard (Noise_IK) | X25519 (+ ML-KEM-768) + Ed25519 + ChaCha20-Poly1305 + `yamux` (TCP/QUIC) |
 
 ---
 
@@ -106,7 +106,7 @@ Useful for peers behind symmetric NATs or isolated LAN/CI networks:
 
 ## Point-to-Point Tunnels (`expose` & `connect`)
 
-When you only need to expose a single internal service (SSH, Postgres, an admin API, or a local GPU endpoint) without deploying a full mesh config, use the 2-command tunnel workflow. Both commands run the same Ed25519 + X25519 (+ optional ML-KEM-768 `--pqc`) ChaCha20-Poly1305 + `yamux` transport and verify peers directly against static YAML or TON liteservers.
+When you only need to expose a single internal service (SSH, Postgres, an admin API, or a local GPU endpoint) without deploying a full mesh config, use the 2-command tunnel workflow. Both commands run the same Ed25519 + X25519 (+ optional ML-KEM-768 `--pqc`) ChaCha20-Poly1305 + `yamux` transport over TCP (default) or UDP QUIC (`--transport quic`), and verify peers directly against static YAML or TON liteservers.
 
 ### 1. Expose a local service
 
@@ -116,18 +116,20 @@ With a static allowlist (`static.yaml`):
 ./bin/ton-mesh expose \
   --target 127.0.0.1:8080 \
   --listen :19443 \
+  --transport quic \
   --key node.key \
   --acl static.yaml \
   --domain api.myteam.ton \
   --pqc
 ```
 
-Or backed directly by an on-chain `MeshACL` contract via TON liteservers (fail-closed, periodic revocation checks):
+Or backed directly by an on-chain `MeshACL` contract via TON liteservers (fail-closed, periodic revocation checks, optional TEP-62 NFT verification):
 
 ```bash
 ./bin/ton-mesh expose \
   --target 127.0.0.1:8080 \
   --listen :19443 \
+  --transport quic \
   --key node.key \
   --acl-contract EQ... \
   --network testnet \
@@ -135,12 +137,14 @@ Or backed directly by an on-chain `MeshACL` contract via TON liteservers (fail-c
   --pqc
 ```
 
-Example `static.yaml`:
+Example `static.yaml` (add `nft_item` and optional `nft_owner` when binding peers to TEP-62 NFTs in `MODE_NFT_GATED`):
 
 ```yaml
 allowed_peers:
   - adnl_id: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
     name: laptop
+    nft_item: EQ...   # optional TEP-62 NFT item address
+    nft_owner: EQ...  # optional expected NFT owner wallet
 ```
 
 ### 2. Connect from an authorized client
@@ -150,6 +154,7 @@ allowed_peers:
   --remote 203.0.113.10:19443 \
   --peer <server-adnl-hex-or-ed25519-pubkey> \
   --listen 127.0.0.1:18080 \
+  --transport quic \
   --key client.key \
   --pqc
 ```
@@ -188,6 +193,7 @@ mesh_name: myteam.ton
 node_name: gpu-1.myteam.ton
 key_file: ./ton-mesh.key
 
+transport: tcp # tcp | quic
 listen_addr: 0.0.0.0:19443
 advertise_endpoints:
   - 203.0.113.10:19443
@@ -202,11 +208,14 @@ acl:
   contract_address: EQ...
   ton_network: testnet # mainnet | testnet | URL or local global.config.json
   blind_salt: "" # optional secret salt for blinded on-chain MeshACL lookups
+  nft_collection: "" # optional TEP-62 NFT collection address for MODE_NFT_GATED
   cache_ttl_seconds: 30
   allowed_peers:
     - adnl_id: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
       name: db-1.myteam.ton
       roles: 1 # 1=Member, 2=Admin, 4=Relay, 8=ExitNode
+      nft_item: "" # optional TEP-62 NFT item address
+      nft_owner: "" # optional expected TEP-62 NFT owner address
 
 discovery:
   mode: bootstrap # bootstrap | ton-dht | memory
@@ -257,7 +266,7 @@ npm run deploy -- --owner <OWNER_TON_ADDRESS> --mesh-name myteam.ton --mode 0
 Modes:
 - `0`: Whitelist (explicitly added, non-revoked, unexpired peers)
 - `1`: Open with revocation (all peers allowed unless revoked)
-- `2`: NFT-gated (binds an optional `--nft-collection` address with on-chain revocation)
+- `2`: NFT-gated (binds an `--nft-collection` address; `TONContractACL` calls TEP-62 `get_nft_data` via TON liteservers to verify item initialization, collection match, and owner match while still enforcing on-chain revocation)
 
 ---
 
@@ -269,7 +278,7 @@ ton-mesh/
 ├── contracts/          # Tolk MeshACL contract, TS wrappers, deploy script, sandbox tests
 ├── docs/               # Architecture overview and wire/ABI specification
 ├── pkg/
-│   ├── acl/            # TONContractACL (raw & blinded), StaticACL, CompositeACL
+│   ├── acl/            # TONContractACL (raw, blinded, TEP-62 NFT), StaticACL, CompositeACL
 │   ├── config/         # YAML schema, defaults, validation
 │   ├── daemon/         # Node orchestrator, local HTTP control API, /metrics
 │   ├── discovery/      # TON DHT, HTTP/UDP bootstrap, in-memory discovery
@@ -277,8 +286,8 @@ ton-mesh/
 │   ├── identity/       # Ed25519 keys, ADNL ID, 10.69.0.0/16 IP, signed records
 │   ├── proxy/          # SOCKS5 proxy and TCP service forwarder
 │   ├── relay/          # Zero-knowledge TCP relay server and client
-│   ├── transport/      # X25519/Ed25519 + ML-KEM-768 PQC handshake, ChaCha20-Poly1305 AEAD, yamux, QUIC
-│   ├── tun/            # Virtual TUN interface, Linux /dev/net/tun, anti-spoofing IPv4 router
+│   ├── transport/      # X25519/Ed25519 + ML-KEM-768 PQC handshake, ChaCha20-Poly1305 AEAD, yamux, TCP & QUIC
+│   ├── tun/            # Virtual TUN interface, OS-native Linux /dev/net/tun, macOS utun, Windows WinTun, L3 router
 │   ├── tunnel/         # Point-to-point expose/connect tunnel runtime
 │   └── types/          # Shared types and provider interfaces
 └── tests/integration/  # Multi-node direct, ACL revocation, and NAT-relayed E2E tests
@@ -307,7 +316,7 @@ cd contracts && npm test
 
 ## Roadmap
 
-### v0.1 (Current)
+### v0.1
 - [x] Ed25519 identity, TON ADNL ID derivation, deterministic `10.69.0.0/16` IPs
 - [x] Tolk 1.5 `MeshACL` smart contract + `@ton/sandbox` test suite
 - [x] TON LiteClient ACL verification with caching and mid-session revocation
@@ -315,14 +324,18 @@ cd contracts && npm test
 - [x] Mutual-auth ChaCha20-Poly1305 encrypted tunnels over `yamux`
 - [x] Zero-knowledge TCP NAT relay, SOCKS5 proxy, TCP forwarder, local UDP DNS, virtual TUN router
 
-### v0.2 (Current)
+### v0.2
 - [x] Hybrid post-quantum handshake (X25519 + ML-KEM-768 + Ed25519) and QUIC transport primitives
 - [x] 2-command point-to-point tunnels (`ton-mesh expose` / `ton-mesh connect`)
 - [x] Privacy-preserving blinded `MeshACL` peer ID lookups (`ton-mesh acl-hash`, `acl.blind_salt`)
 - [x] Linux `/dev/net/tun` adapter, Prometheus `/metrics`, and optional control API bearer auth
 
+### v0.3 (Current)
+- [x] Live on-chain TEP-62 `get_nft_data` ownership verification for `MODE_NFT_GATED` meshes
+- [x] End-to-end QUIC transport wired into daemon, `expose`, and `connect` (`--transport quic`, `transport: quic`)
+- [x] OS-native macOS `utun` and Windows WinTun L3 adapters (pure Go, zero CGo)
+- [x] Automated cross-platform release workflow (`linux`, `darwin`, `windows` binaries + SHA-256 checksums)
+
 ### Next
-- [ ] Windows (WinTun) and macOS (`utun`) OS-native TUN adapters
 - [ ] TON payment-channel incentivized relays
 - [ ] Multi-hop onion routing across relay nodes
-- [ ] On-chain NFT item ownership proofs for `MODE_NFT_GATED` meshes

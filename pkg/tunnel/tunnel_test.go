@@ -18,9 +18,11 @@ import (
 
 	"github.com/Aloeidae/ton-mesh/pkg/acl"
 	"github.com/Aloeidae/ton-mesh/pkg/identity"
+	"github.com/Aloeidae/ton-mesh/pkg/transport"
 	"github.com/Aloeidae/ton-mesh/pkg/types"
 	"github.com/xssnick/tonutils-go/address"
 	"github.com/xssnick/tonutils-go/ton"
+	"github.com/xssnick/tonutils-go/tvm/cell"
 )
 
 func TestParsePeerSpec(t *testing.T) {
@@ -377,6 +379,16 @@ func (m *mockBlindedTONGetter) CurrentMasterchainInfo(ctx context.Context) (*ton
 func (m *mockBlindedTONGetter) RunGetMethod(ctx context.Context, blockInfo *ton.BlockIDExt, addr *address.Address, method string, params ...interface{}) (*ton.ExecutionResult, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if method == acl.GetterGetMeshInfo {
+		ownerSlice := cell.BeginCell().MustStoreAddr(address.NewAddress(0, 0, make([]byte, 32))).EndCell().BeginParse()
+		noneSlice := cell.BeginCell().MustStoreAddr(address.NewAddressNone()).EndCell().BeginParse()
+		return ton.NewExecutionResult([]any{
+			ownerSlice,
+			big.NewInt(1),
+			big.NewInt(int64(acl.MeshModeWhitelist)),
+			noneSlice,
+		}), nil
+	}
 	key := params[0].(*big.Int).String()
 	ok := m.allowed[key]
 	switch method {
@@ -476,5 +488,86 @@ func TestExposeAndConnectWithBlindedTONContractACL(t *testing.T) {
 	})
 	if err := intruderConn.VerifyConnection(ctx); err == nil {
 		t.Fatalf("expected intruder rejected by blinded on-chain ACL")
+	}
+}
+
+func TestExposeAndConnectQUICWithPQCAndACL(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, "quic-ok:%s", r.URL.Path)
+	}))
+	defer backend.Close()
+	targetAddr := strings.TrimPrefix(backend.URL, "http://")
+
+	srvID, _ := identity.Generate()
+	cliID, _ := identity.Generate()
+	intruderID, _ := identity.Generate()
+
+	staticACL := acl.NewStaticACL(acl.WithPeers(&types.PeerInfo{
+		ADNLID: cliID.ADNLID,
+		Name:   "quic-client",
+		Roles:  types.RoleMember,
+	}))
+
+	exposer, err := NewExposer(ExposeConfig{
+		Identity:   srvID,
+		TargetAddr: targetAddr,
+		ListenAddr: "127.0.0.1:0",
+		Transport:  transport.TransportQUIC,
+		ACL:        staticACL,
+		EnablePQC:  true,
+	})
+	if err != nil {
+		t.Fatalf("NewExposer(quic): %v", err)
+	}
+	if err := exposer.Start(ctx); err != nil {
+		t.Fatalf("Exposer(quic).Start: %v", err)
+	}
+	defer func() { _ = exposer.Close() }()
+
+	connector, err := NewConnector(ConnectConfig{
+		Identity:   cliID,
+		RemoteAddr: exposer.ListenAddr(),
+		Peer:       srvID.ADNLID.Hex(),
+		ListenAddr: "127.0.0.1:0",
+		Transport:  transport.TransportQUIC,
+		EnablePQC:  true,
+	})
+	if err != nil {
+		t.Fatalf("NewConnector(quic): %v", err)
+	}
+	if err := connector.Start(ctx); err != nil {
+		t.Fatalf("Connector(quic).Start: %v", err)
+	}
+	defer func() { _ = connector.Close() }()
+
+	httpClient := &http.Client{Timeout: 4 * time.Second}
+	resp, err := httpClient.Get("http://" + connector.ListenAddr() + "/v1/quic")
+	if err != nil {
+		t.Fatalf("HTTP GET via QUIC tunnel: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if string(body) != "quic-ok:/v1/quic" {
+		t.Fatalf("got %q, want quic-ok:/v1/quic", string(body))
+	}
+
+	// Unauthorized peer must be rejected over QUIC.
+	intruderConn, err := NewConnector(ConnectConfig{
+		Identity:         intruderID,
+		RemoteAddr:       exposer.ListenAddr(),
+		Peer:             srvID.ADNLID.Hex(),
+		ListenAddr:       "127.0.0.1:0",
+		Transport:        transport.TransportQUIC,
+		EnablePQC:        true,
+		HandshakeTimeout: 2 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewConnector(quic intruder): %v", err)
+	}
+	if err := intruderConn.VerifyConnection(ctx); err == nil {
+		t.Fatalf("expected unauthorized peer rejected over QUIC")
 	}
 }

@@ -46,6 +46,7 @@ var _ types.TunnelDialer = (*Node)(nil)
 type NodeConfig struct {
 	PrivateKey         ed25519.PrivateKey
 	MeshID             [32]byte
+	Transport          string
 	ListenAddr         string
 	ACL                types.ACLProvider
 	Discovery          types.DiscoveryProvider
@@ -100,7 +101,7 @@ func (s *peerSession) close() {
 	}
 }
 
-// Node manages authenticated yamux sessions over direct or relayed TCP.
+// Node manages authenticated yamux sessions over direct (TCP or QUIC) or relayed links.
 type Node struct {
 	cfg     NodeConfig
 	localID types.ADNLID
@@ -111,6 +112,7 @@ type Node struct {
 	ctx          context.Context
 	cancel       context.CancelFunc
 	ln           net.Listener
+	quicLn       *QUICListener
 	relayClients map[string]*relay.Client
 	sessions     map[types.ADNLID]*peerSession
 	dialLocks    map[types.ADNLID]*sync.Mutex
@@ -121,6 +123,11 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	if len(cfg.PrivateKey) != ed25519.PrivateKeySize {
 		return nil, errors.New("transport: invalid ed25519 private key")
 	}
+	proto, err := NormalizeTransport(cfg.Transport)
+	if err != nil {
+		return nil, err
+	}
+	cfg.Transport = proto
 	if cfg.HandshakeTimeout <= 0 {
 		cfg.HandshakeTimeout = 10 * time.Second
 	}
@@ -158,9 +165,16 @@ func (n *Node) LocalID() types.ADNLID {
 	return n.localID
 }
 
+func (n *Node) Transport() string {
+	return n.cfg.Transport
+}
+
 func (n *Node) ListenAddr() string {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if n.quicLn != nil {
+		return n.quicLn.Addr()
+	}
 	if n.ln == nil {
 		return ""
 	}
@@ -179,15 +193,27 @@ func (n *Node) Start(ctx context.Context) error {
 	}
 
 	nodeCtx, cancel := context.WithCancel(ctx)
-	var ln net.Listener
+	var (
+		ln     net.Listener
+		quicLn *QUICListener
+	)
 	if n.cfg.ListenAddr != "" {
-		var lc net.ListenConfig
 		var err error
-		ln, err = lc.Listen(nodeCtx, "tcp", n.cfg.ListenAddr)
-		if err != nil {
-			cancel()
-			n.mu.Unlock()
-			return fmt.Errorf("transport: listen %s: %w", n.cfg.ListenAddr, err)
+		if n.cfg.Transport == TransportQUIC {
+			quicLn, err = ListenQUIC(n.cfg.ListenAddr, n.cfg.PrivateKey)
+			if err != nil {
+				cancel()
+				n.mu.Unlock()
+				return fmt.Errorf("transport: listen quic %s: %w", n.cfg.ListenAddr, err)
+			}
+		} else {
+			var lc net.ListenConfig
+			ln, err = lc.Listen(nodeCtx, "tcp", n.cfg.ListenAddr)
+			if err != nil {
+				cancel()
+				n.mu.Unlock()
+				return fmt.Errorf("transport: listen %s: %w", n.cfg.ListenAddr, err)
+			}
 		}
 	}
 
@@ -209,6 +235,11 @@ func (n *Node) Start(ctx context.Context) error {
 			if ln != nil {
 				_ = ln.Close()
 			}
+			if quicLn != nil {
+				closeCtx, closeCancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+				_ = quicLn.Close(closeCtx)
+				closeCancel()
+			}
 			cancel()
 			n.mu.Unlock()
 			return fmt.Errorf("transport: register with relay %s: %w", rAddr, err)
@@ -219,6 +250,7 @@ func (n *Node) Start(ctx context.Context) error {
 	n.ctx = nodeCtx
 	n.cancel = cancel
 	n.ln = ln
+	n.quicLn = quicLn
 	n.relayClients = clients
 	n.started = true
 	n.mu.Unlock()
@@ -235,6 +267,14 @@ func (n *Node) Start(ctx context.Context) error {
 		go func() {
 			defer n.wg.Done()
 			n.acceptDirectLoop(nodeCtx, ln)
+		}()
+	}
+
+	if quicLn != nil {
+		n.wg.Add(1)
+		go func() {
+			defer n.wg.Done()
+			n.acceptQUICLoop(nodeCtx, quicLn)
 		}()
 	}
 
@@ -257,6 +297,7 @@ func (n *Node) Close() error {
 	}
 	n.closed = true
 	ln := n.ln
+	quicLn := n.quicLn
 	cancel := n.cancel
 
 	relays := make([]*relay.Client, 0, len(n.relayClients))
@@ -279,11 +320,19 @@ func (n *Node) Close() error {
 	if ln != nil {
 		err = ln.Close()
 	}
-	for _, rc := range relays {
-		_ = rc.Close()
-	}
 	for _, sess := range sessions {
 		sess.close()
+	}
+	if quicLn != nil {
+		closeCtx, closeCancel := context.WithTimeout(context.Background(), 250*time.Millisecond)
+		qErr := quicLn.Close(closeCtx)
+		closeCancel()
+		if err == nil {
+			err = qErr
+		}
+	}
+	for _, rc := range relays {
+		_ = rc.Close()
 	}
 	return err
 }
@@ -302,6 +351,29 @@ func (n *Node) acceptDirectLoop(ctx context.Context, ln net.Listener) {
 			defer n.wg.Done()
 			n.handleInboundConn(ctx, c, c.RemoteAddr().String(), false)
 		}(conn)
+	}
+}
+
+func (n *Node) acceptQUICLoop(ctx context.Context, qln *QUICListener) {
+	for {
+		qconn, err := qln.AcceptConn(ctx)
+		if err != nil {
+			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+				return
+			}
+			continue
+		}
+		n.wg.Add(1)
+		go func() {
+			defer n.wg.Done()
+			hsCtx, hsCancel := context.WithTimeout(ctx, n.cfg.HandshakeTimeout)
+			sConn, err := qln.AcceptStreamFromConn(hsCtx, qconn)
+			hsCancel()
+			if err != nil {
+				return
+			}
+			n.handleInboundConn(ctx, sConn, "quic://"+sConn.RemoteAddr().String(), false)
+		}()
 	}
 }
 
@@ -623,12 +695,28 @@ func (n *Node) getOrDialSession(ctx context.Context, target types.ADNLID) (*peer
 
 	dialer := net.Dialer{Timeout: n.cfg.DialTimeout}
 	for _, ep := range directEndpoints {
-		conn, err := dialer.DialContext(ctx, "tcp", ep)
-		if err == nil {
-			rawConn = conn
-			chosenEP = ep
-			viaRelay = false
-			break
+		var (
+			conn net.Conn
+			err  error
+		)
+		if n.cfg.Transport == TransportQUIC {
+			dialCtx, dialCancel := context.WithTimeout(ctx, n.cfg.DialTimeout)
+			conn, err = DialQUIC(dialCtx, ep, n.cfg.PrivateKey)
+			dialCancel()
+			if err == nil {
+				rawConn = conn
+				chosenEP = "quic://" + ep
+				viaRelay = false
+				break
+			}
+		} else {
+			conn, err = dialer.DialContext(ctx, "tcp", ep)
+			if err == nil {
+				rawConn = conn
+				chosenEP = ep
+				viaRelay = false
+				break
+			}
 		}
 		lastErr = err
 	}

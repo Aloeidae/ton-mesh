@@ -15,6 +15,7 @@ import (
 	"github.com/Aloeidae/ton-mesh/pkg/types"
 	"github.com/xssnick/tonutils-go/address"
 	"github.com/xssnick/tonutils-go/ton"
+	"github.com/xssnick/tonutils-go/tvm/cell"
 )
 
 type mockOnChainPeer struct {
@@ -26,22 +27,39 @@ type mockOnChainPeer struct {
 	denyOverride bool
 }
 
+type mockOnChainNFT struct {
+	initialized bool
+	index       int64
+	collection  *address.Address
+	owner       *address.Address
+	content     *cell.Cell
+}
+
 type mockTONClient struct {
-	mu           sync.Mutex
-	peers        map[string]*mockOnChainPeer
-	mcErr        error
-	getPeerErr   error
-	isAuthErr    error
-	getPeerCalls int
-	isAuthCalls  int
-	mcCalls      int
-	malformed    bool
-	openMode     bool
+	mu            sync.Mutex
+	peers         map[string]*mockOnChainPeer
+	nfts          map[string]*mockOnChainNFT
+	mcErr         error
+	getPeerErr    error
+	isAuthErr     error
+	getMeshErr    error
+	getNFTErr     error
+	getPeerCalls  int
+	isAuthCalls   int
+	getMeshCalls  int
+	getNFTCalls   int
+	mcCalls       int
+	malformed     bool
+	openMode      bool
+	meshMode      uint8
+	meshModeSet   bool
+	nftCollection *address.Address
 }
 
 func newMockTONClient() *mockTONClient {
 	return &mockTONClient{
 		peers: make(map[string]*mockOnChainPeer),
+		nfts:  make(map[string]*mockOnChainNFT),
 	}
 }
 
@@ -49,6 +67,29 @@ func (m *mockTONClient) setPeer(id types.ADNLID, p *mockOnChainPeer) {
 	m.mu.Lock()
 	m.peers[id.Uint256BigInt().String()] = p
 	m.mu.Unlock()
+}
+
+func (m *mockTONClient) setNFT(itemAddr *address.Address, nft *mockOnChainNFT) {
+	m.mu.Lock()
+	m.nfts[itemAddr.StringRaw()] = nft
+	m.mu.Unlock()
+}
+
+func addrSlice(a *address.Address) *cell.Slice {
+	if a == nil {
+		a = address.NewAddressNone()
+	}
+	return cell.BeginCell().MustStoreAddr(a).EndCell().BeginParse()
+}
+
+func (m *mockTONClient) effectiveModeLocked() uint8 {
+	if m.meshModeSet {
+		return m.meshMode
+	}
+	if m.openMode {
+		return MeshModeOpenWithRevocation
+	}
+	return MeshModeWhitelist
 }
 
 func (m *mockTONClient) CurrentMasterchainInfo(ctx context.Context) (*ton.BlockIDExt, error) {
@@ -110,7 +151,8 @@ func (m *mockTONClient) RunGetMethod(ctx context.Context, blockInfo *ton.BlockID
 		nowUnix := params[1].(*big.Int).Int64()
 		p, ok := m.peers[key]
 		if !ok {
-			if m.openMode {
+			mode := m.effectiveModeLocked()
+			if mode == MeshModeOpenWithRevocation || mode == MeshModeNFTGated {
 				return ton.NewExecutionResult([]any{big.NewInt(-1)}), nil
 			}
 			return ton.NewExecutionResult([]any{big.NewInt(0)}), nil
@@ -119,6 +161,45 @@ func (m *mockTONClient) RunGetMethod(ctx context.Context, blockInfo *ton.BlockID
 			return ton.NewExecutionResult([]any{big.NewInt(0)}), nil
 		}
 		return ton.NewExecutionResult([]any{big.NewInt(-1)}), nil
+
+	case GetterGetMeshInfo:
+		m.getMeshCalls++
+		if m.getMeshErr != nil {
+			return nil, m.getMeshErr
+		}
+		owner := address.NewAddress(0, 0, make([]byte, 32))
+		mode := m.effectiveModeLocked()
+		return ton.NewExecutionResult([]any{
+			addrSlice(owner),
+			big.NewInt(1),
+			big.NewInt(int64(mode)),
+			addrSlice(m.nftCollection),
+		}), nil
+
+	case GetterGetNFTData:
+		m.getNFTCalls++
+		if m.getNFTErr != nil {
+			return nil, m.getNFTErr
+		}
+		nft, ok := m.nfts[addr.StringRaw()]
+		if !ok {
+			return nil, errors.New("nft contract not deployed")
+		}
+		initVal := int64(0)
+		if nft.initialized {
+			initVal = -1
+		}
+		content := nft.content
+		if content == nil {
+			content = cell.BeginCell().EndCell()
+		}
+		return ton.NewExecutionResult([]any{
+			big.NewInt(initVal),
+			big.NewInt(nft.index),
+			addrSlice(nft.collection),
+			addrSlice(nft.owner),
+			content,
+		}), nil
 
 	default:
 		return nil, errors.New("unexpected getter method: " + method)
@@ -552,4 +633,176 @@ func TestTONContractACLBlindedMode(t *testing.T) {
 	}
 
 	blindedACL.Close()
+}
+
+func makeTestTONAddr(b byte) *address.Address {
+	raw := make([]byte, 32)
+	for i := range raw {
+		raw[i] = b
+	}
+	return address.NewAddress(0, 0, raw)
+}
+
+func TestTONContractACLNFTGatedMode(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	collectionAddr := makeTestTONAddr(0x10)
+	otherCollectionAddr := makeTestTONAddr(0x11)
+	ownerAlice := makeTestTONAddr(0x21)
+	ownerBob := makeTestTONAddr(0x22)
+	itemAlice := makeTestTONAddr(0x31)
+	itemWrongCol := makeTestTONAddr(0x32)
+	itemUninit := makeTestTONAddr(0x33)
+	itemWrongOwner := makeTestTONAddr(0x34)
+	itemRevoked := makeTestTONAddr(0x35)
+
+	alice, _ := identity.Generate()
+	wrongColPeer, _ := identity.Generate()
+	uninitPeer, _ := identity.Generate()
+	wrongOwnerPeer, _ := identity.Generate()
+	revokedPeer, _ := identity.Generate()
+	unmappedPeer, _ := identity.Generate()
+
+	mock := newMockTONClient()
+	mock.meshMode = MeshModeNFTGated
+	mock.meshModeSet = true
+	mock.nftCollection = collectionAddr
+
+	mock.setNFT(itemAlice, &mockOnChainNFT{
+		initialized: true,
+		index:       1,
+		collection:  collectionAddr,
+		owner:       ownerAlice,
+	})
+	mock.setNFT(itemWrongCol, &mockOnChainNFT{
+		initialized: true,
+		index:       2,
+		collection:  otherCollectionAddr,
+		owner:       ownerAlice,
+	})
+	mock.setNFT(itemUninit, &mockOnChainNFT{
+		initialized: false,
+		index:       3,
+		collection:  collectionAddr,
+		owner:       ownerAlice,
+	})
+	mock.setNFT(itemWrongOwner, &mockOnChainNFT{
+		initialized: true,
+		index:       4,
+		collection:  collectionAddr,
+		owner:       ownerBob,
+	})
+	mock.setNFT(itemRevoked, &mockOnChainNFT{
+		initialized: true,
+		index:       5,
+		collection:  collectionAddr,
+		owner:       ownerAlice,
+	})
+	// Blacklist revokedPeer on MeshACL despite holding a valid NFT.
+	mock.setPeer(revokedPeer.ADNLID, &mockOnChainPeer{
+		revoked: true,
+	})
+
+	contractAddr := makeTestTONAddr(0x01)
+	nftACL, err := NewTONContractACL(TONContractACLConfig{
+		ContractAddress: contractAddr,
+		Client:          mock,
+		CacheTTL:        30 * time.Second,
+		Clock:           clock,
+		PeerNFTs: map[types.ADNLID]PeerNFTBinding{
+			alice.ADNLID:          {ItemAddress: itemAlice.String(), OwnerAddress: ownerAlice.String()},
+			wrongColPeer.ADNLID:   {ItemAddress: itemWrongCol.String()},
+			uninitPeer.ADNLID:     {ItemAddress: itemUninit.String()},
+			wrongOwnerPeer.ADNLID: {ItemAddress: itemWrongOwner.String(), OwnerAddress: ownerAlice.String()},
+			revokedPeer.ADNLID:    {ItemAddress: itemRevoked.String(), OwnerAddress: ownerAlice.String()},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewTONContractACL(nft): %v", err)
+	}
+
+	// Valid TEP-62 NFT holder is allowed.
+	dec, err := nftACL.IsAuthorized(ctx, alice.ADNLID)
+	if err != nil || !dec.Allowed {
+		t.Fatalf("expected valid NFT holder alice allowed, got dec=%+v err=%v", dec, err)
+	}
+
+	// Subsequent call within CacheTTL hits cache without new get_nft_data RPC.
+	nftCallsBefore := mock.getNFTCalls
+	now = now.Add(10 * time.Second)
+	decCached, err := nftACL.IsAuthorized(ctx, alice.ADNLID)
+	if err != nil || !decCached.Allowed {
+		t.Fatalf("expected cached NFT decision for alice, got dec=%+v err=%v", decCached, err)
+	}
+	if mock.getNFTCalls != nftCallsBefore {
+		t.Fatalf("expected cache hit for NFT check, got %d new get_nft_data calls", mock.getNFTCalls-nftCallsBefore)
+	}
+
+	// Wrong collection is rejected.
+	decWrongCol, err := nftACL.IsAuthorized(ctx, wrongColPeer.ADNLID)
+	if err != nil || decWrongCol.Allowed {
+		t.Fatalf("expected wrong collection rejected, got dec=%+v err=%v", decWrongCol, err)
+	}
+
+	// Uninitialized NFT item is rejected.
+	decUninit, err := nftACL.IsAuthorized(ctx, uninitPeer.ADNLID)
+	if err != nil || decUninit.Allowed {
+		t.Fatalf("expected uninitialized NFT rejected, got dec=%+v err=%v", decUninit, err)
+	}
+
+	// Wrong owner is rejected.
+	decWrongOwner, err := nftACL.IsAuthorized(ctx, wrongOwnerPeer.ADNLID)
+	if err != nil || decWrongOwner.Allowed {
+		t.Fatalf("expected wrong owner rejected, got dec=%+v err=%v", decWrongOwner, err)
+	}
+
+	// Peer without configured NFT item mapping is rejected.
+	decUnmapped, err := nftACL.IsAuthorized(ctx, unmappedPeer.ADNLID)
+	if err != nil || decUnmapped.Allowed {
+		t.Fatalf("expected unmapped peer rejected in NFT-gated mode, got dec=%+v err=%v", decUnmapped, err)
+	}
+
+	// Revoked peer in NFT-gated mode is still rejected even with a valid NFT.
+	decRevoked, err := nftACL.IsAuthorized(ctx, revokedPeer.ADNLID)
+	if err != nil || decRevoked.Allowed {
+		t.Fatalf("expected revoked peer rejected in NFT-gated mode, got dec=%+v err=%v", decRevoked, err)
+	}
+
+	// Direct VerifyNFTOwnership checks.
+	data, err := nftACL.VerifyNFTOwnership(ctx, itemAlice.String(), collectionAddr.String(), ownerAlice.String())
+	if err != nil || !data.Initialized || !data.Collection.Equals(collectionAddr) || !data.Owner.Equals(ownerAlice) {
+		t.Fatalf("VerifyNFTOwnership valid failed: data=%+v err=%v", data, err)
+	}
+	if _, err := nftACL.VerifyNFTOwnership(ctx, itemWrongCol.String(), collectionAddr.String(), ""); !errors.Is(err, ErrNFTCollectionMismatch) {
+		t.Fatalf("expected ErrNFTCollectionMismatch, got %v", err)
+	}
+	if _, err := nftACL.VerifyNFTOwnership(ctx, itemUninit.String(), collectionAddr.String(), ""); !errors.Is(err, ErrNFTNotInitialized) {
+		t.Fatalf("expected ErrNFTNotInitialized, got %v", err)
+	}
+	if _, err := nftACL.VerifyNFTOwnership(ctx, itemWrongOwner.String(), collectionAddr.String(), ownerAlice.String()); !errors.Is(err, ErrNFTOwnerMismatch) {
+		t.Fatalf("expected ErrNFTOwnerMismatch, got %v", err)
+	}
+
+	// Liteserver error during get_nft_data fails closed and is not cached.
+	nftACL.Invalidate(alice.ADNLID)
+	mock.getNFTErr = errors.New("liteserver timeout")
+	decRPCErr, err := nftACL.IsAuthorized(ctx, alice.ADNLID)
+	if err == nil || decRPCErr.Allowed {
+		t.Fatalf("expected fail-closed on get_nft_data RPC error, got dec=%+v err=%v", decRPCErr, err)
+	}
+	mock.getNFTErr = nil
+
+	// Ownership transfer away from ownerAlice is caught after cache expiry.
+	mock.setNFT(itemAlice, &mockOnChainNFT{
+		initialized: true,
+		index:       1,
+		collection:  collectionAddr,
+		owner:       ownerBob,
+	})
+	decTransferred, err := nftACL.IsAuthorized(ctx, alice.ADNLID)
+	if err != nil || decTransferred.Allowed {
+		t.Fatalf("expected alice denied after NFT ownership transfer, got dec=%+v err=%v", decTransferred, err)
+	}
 }

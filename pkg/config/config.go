@@ -38,11 +38,18 @@ const (
 	DiscoveryModeMemory    = "memory"
 )
 
+const (
+	TransportTCP  = "tcp"
+	TransportQUIC = "quic"
+)
+
 type StaticPeerConfig struct {
-	ADNLID string `yaml:"adnl_id" json:"adnl_id"`
-	Name   string `yaml:"name,omitempty" json:"name,omitempty"`
-	MeshIP string `yaml:"mesh_ip,omitempty" json:"mesh_ip,omitempty"`
-	Roles  uint32 `yaml:"roles,omitempty" json:"roles,omitempty"`
+	ADNLID      string `yaml:"adnl_id" json:"adnl_id"`
+	Name        string `yaml:"name,omitempty" json:"name,omitempty"`
+	MeshIP      string `yaml:"mesh_ip,omitempty" json:"mesh_ip,omitempty"`
+	Roles       uint32 `yaml:"roles,omitempty" json:"roles,omitempty"`
+	NFTItemAddr string `yaml:"nft_item,omitempty" json:"nft_item,omitempty"`
+	NFTOwner    string `yaml:"nft_owner,omitempty" json:"nft_owner,omitempty"`
 }
 
 type ACLConfig struct {
@@ -50,6 +57,7 @@ type ACLConfig struct {
 	ContractAddress string             `yaml:"contract_address,omitempty" json:"contract_address,omitempty"`
 	TONNetwork      string             `yaml:"ton_network,omitempty" json:"ton_network,omitempty"`
 	BlindSalt       string             `yaml:"blind_salt,omitempty" json:"blind_salt,omitempty"`
+	NFTCollection   string             `yaml:"nft_collection,omitempty" json:"nft_collection,omitempty"`
 	CacheTTLSeconds int                `yaml:"cache_ttl_seconds,omitempty" json:"cache_ttl_seconds,omitempty"`
 	AllowedPeers    []StaticPeerConfig `yaml:"allowed_peers,omitempty" json:"allowed_peers,omitempty"`
 }
@@ -67,6 +75,7 @@ type Config struct {
 	MeshSalt            string                 `yaml:"mesh_salt,omitempty" json:"mesh_salt,omitempty"`
 	NodeName            string                 `yaml:"node_name" json:"node_name"`
 	KeyFile             string                 `yaml:"key_file" json:"key_file"`
+	Transport           string                 `yaml:"transport,omitempty" json:"transport,omitempty"`
 	ListenAddr          string                 `yaml:"listen_addr" json:"listen_addr"`
 	AdvertiseEndpoints  []string               `yaml:"advertise_endpoints,omitempty" json:"advertise_endpoints,omitempty"`
 	ControlAddr         string                 `yaml:"control_addr" json:"control_addr"`
@@ -94,6 +103,7 @@ func DefaultConfig(nodeName, meshName string) *Config {
 		MeshName:    meshName,
 		NodeName:    nodeName,
 		KeyFile:     DefaultKeyFile,
+		Transport:   TransportTCP,
 		ListenAddr:  DefaultListenAddr,
 		ControlAddr: DefaultControlAddr,
 		SOCKS5Addr:  "127.0.0.1:1080",
@@ -123,6 +133,7 @@ func Load(path string) (*Config, error) {
 	// Pre-populate so explicit empty listen_addr (relay-only) isn't overwritten.
 	cfg := &Config{
 		KeyFile:     DefaultKeyFile,
+		Transport:   TransportTCP,
 		ListenAddr:  DefaultListenAddr,
 		ControlAddr: DefaultControlAddr,
 		ACL: ACLConfig{
@@ -224,6 +235,13 @@ func (c *Config) Validate() error {
 		return err
 	}
 
+	proto := strings.ToLower(strings.TrimSpace(c.Transport))
+	switch proto {
+	case "", TransportTCP, TransportQUIC:
+	default:
+		return fmt.Errorf("unsupported transport %q (want tcp or quic)", c.Transport)
+	}
+
 	aclMode := strings.ToLower(strings.TrimSpace(c.ACL.Mode))
 	switch aclMode {
 	case "", ACLModeStatic, ACLModeOpen:
@@ -235,6 +253,12 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("unsupported acl.mode %q (want static, ton-contract, composite, or open)", c.ACL.Mode)
 	}
 
+	if col := strings.TrimSpace(c.ACL.NFTCollection); col != "" {
+		if err := acl.ValidateTONAddress(col); err != nil {
+			return fmt.Errorf("acl.nft_collection %q: %w", col, err)
+		}
+	}
+
 	for i, peer := range c.ACL.AllowedPeers {
 		if _, err := types.ParseADNLID(peer.ADNLID); err != nil {
 			return fmt.Errorf("acl.allowed_peers[%d].adnl_id: %w", i, err)
@@ -242,6 +266,21 @@ func (c *Config) Validate() error {
 		if ipStr := strings.TrimSpace(peer.MeshIP); ipStr != "" {
 			if _, err := netip.ParseAddr(ipStr); err != nil {
 				return fmt.Errorf("acl.allowed_peers[%d].mesh_ip %q: %w", i, peer.MeshIP, err)
+			}
+		}
+		itemStr := strings.TrimSpace(peer.NFTItemAddr)
+		ownerStr := strings.TrimSpace(peer.NFTOwner)
+		if itemStr != "" {
+			if err := acl.ValidateTONAddress(itemStr); err != nil {
+				return fmt.Errorf("acl.allowed_peers[%d].nft_item %q: %w", i, itemStr, err)
+			}
+		}
+		if ownerStr != "" {
+			if itemStr == "" {
+				return fmt.Errorf("acl.allowed_peers[%d].nft_owner requires nft_item", i)
+			}
+			if err := acl.ValidateTONAddress(ownerStr); err != nil {
+				return fmt.Errorf("acl.allowed_peers[%d].nft_owner %q: %w", i, ownerStr, err)
 			}
 		}
 	}
@@ -318,7 +357,37 @@ func (c *Config) ToPeerInfos() ([]*types.PeerInfo, error) {
 	return out, nil
 }
 
+func (c *Config) ToPeerNFTBindings() (map[types.ADNLID]acl.PeerNFTBinding, error) {
+	if c == nil || len(c.ACL.AllowedPeers) == 0 {
+		return nil, nil
+	}
+	var out map[types.ADNLID]acl.PeerNFTBinding
+	for i, sp := range c.ACL.AllowedPeers {
+		item := strings.TrimSpace(sp.NFTItemAddr)
+		if item == "" {
+			continue
+		}
+		id, err := types.ParseADNLID(sp.ADNLID)
+		if err != nil {
+			return nil, fmt.Errorf("acl.allowed_peers[%d]: %w", i, err)
+		}
+		if out == nil {
+			out = make(map[types.ADNLID]acl.PeerNFTBinding)
+		}
+		out[id] = acl.PeerNFTBinding{
+			ItemAddress:  item,
+			OwnerAddress: strings.TrimSpace(sp.NFTOwner),
+		}
+	}
+	return out, nil
+}
+
 func (c *Config) applyDefaults() {
+	if strings.TrimSpace(c.Transport) == "" {
+		c.Transport = TransportTCP
+	} else {
+		c.Transport = strings.ToLower(strings.TrimSpace(c.Transport))
+	}
 	if strings.TrimSpace(c.ACL.Mode) == "" {
 		c.ACL.Mode = ACLModeStatic
 	}

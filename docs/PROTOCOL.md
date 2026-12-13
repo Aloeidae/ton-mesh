@@ -201,6 +201,14 @@ blinded_id = SHA256("ton-mesh:acl:v1" || salt || ADNLID[0..32])   (32 bytes)
 
 Operators compute `blinded_id` offline via `ton-mesh acl-hash` and register it as the `adnlId` key in `MeshACL` (optionally setting `pubkey = 0` and `meshIp = 0`) so neither raw ADNL IDs nor public keys appear on-chain. When `BlindSalt` is empty, `TONContractACL` queries the raw `ADNLID` directly.
 
+### 3.6 On-Chain TEP-62 NFT Ownership Verification (`MODE_NFT_GATED`)
+When `MeshACL.get_mesh_info()` returns `mode == 2` (`MODE_NFT_GATED`) or `acl.nft_collection` is configured, `TONContractACL` enforces live TEP-62 NFT verification after checking on-chain revocation and `is_authorized`:
+1. Resolves the expected collection address from `get_mesh_info().nft_collection` (and verifies consistency with `acl.nft_collection` if both are set).
+2. Looks up the peer's configured `nft_item` (and optional `nft_owner`) binding.
+3. Calls `get_nft_data()` on `nft_item` via `TONGetterClient.RunGetMethod` and parses `(init, index, collection, owner, content)`.
+4. Fails closed if `init == 0`, `collection != expectedCollection`, `owner` is `addr_none`, or `expectedOwner != ""` and `owner != expectedOwner`.
+5. Caches verification outcomes for `CacheTTL` and never caches liteserver RPC errors.
+
 ---
 
 ## 4. Transport Handshake, AEAD Cipher & `yamux` Streams

@@ -137,10 +137,12 @@ func decode32Hex(s string) ([]byte, error) {
 }
 
 type staticACLPeerEntry struct {
-	ADNLID    string `yaml:"adnl_id"`
-	PublicKey string `yaml:"pubkey"`
-	Name      string `yaml:"name"`
-	Roles     uint32 `yaml:"roles"`
+	ADNLID      string `yaml:"adnl_id"`
+	PublicKey   string `yaml:"pubkey"`
+	Name        string `yaml:"name"`
+	Roles       uint32 `yaml:"roles"`
+	NFTItemAddr string `yaml:"nft_item"`
+	NFTOwner    string `yaml:"nft_owner"`
 }
 
 func (e *staticACLPeerEntry) UnmarshalYAML(value *yaml.Node) error {
@@ -233,10 +235,62 @@ func LoadStaticACLFile(path string) (*acl.StaticACL, int, error) {
 	return staticACL, added, nil
 }
 
+// LoadPeerNFTBindingsFile extracts optional nft_item / nft_owner peer mappings from a YAML file.
+func LoadPeerNFTBindingsFile(path string) (map[types.ADNLID]acl.PeerNFTBinding, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("read peer NFT mappings %q: %w", path, err)
+	}
+	var doc staticACLFileDoc
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return nil, fmt.Errorf("parse peer NFT mappings %q: %w", path, err)
+	}
+	entries := append([]staticACLPeerEntry{}, doc.AllowedPeers...)
+	entries = append(entries, doc.Peers...)
+	if doc.ACL != nil {
+		entries = append(entries, doc.ACL.AllowedPeers...)
+		entries = append(entries, doc.ACL.Peers...)
+	}
+
+	var out map[types.ADNLID]acl.PeerNFTBinding
+	for i, entry := range entries {
+		item := strings.TrimSpace(entry.NFTItemAddr)
+		if item == "" {
+			continue
+		}
+		binding := acl.PeerNFTBinding{
+			ItemAddress:  item,
+			OwnerAddress: strings.TrimSpace(entry.NFTOwner),
+		}
+		var ids []types.ADNLID
+		if pk := strings.TrimSpace(entry.PublicKey); pk != "" {
+			b, err := decode32Hex(pk)
+			if err != nil {
+				return nil, fmt.Errorf("peer NFT mappings %q entry %d pubkey: %w", path, i, err)
+			}
+			ids = []types.ADNLID{identity.DeriveADNLID(ed25519.PublicKey(b))}
+		} else {
+			spec, err := ParsePeerSpec(entry.ADNLID)
+			if err != nil {
+				return nil, fmt.Errorf("peer NFT mappings %q entry %d: %w", path, i, err)
+			}
+			ids = spec.AllowedIDs
+		}
+		if out == nil {
+			out = make(map[types.ADNLID]acl.PeerNFTBinding)
+		}
+		for _, id := range ids {
+			out[id] = binding
+		}
+	}
+	return out, nil
+}
+
 type ExposeConfig struct {
 	Identity         *identity.Identity
 	TargetAddr       string
 	ListenAddr       string
+	Transport        string
 	ACL              types.ACLProvider
 	MeshID           [32]byte
 	Domain           string
@@ -274,6 +328,11 @@ func NewExposer(cfg ExposeConfig) (*Exposer, error) {
 	if cfg.ACL == nil {
 		return nil, ErrMissingACL
 	}
+	proto, err := transport.NormalizeTransport(cfg.Transport)
+	if err != nil {
+		return nil, err
+	}
+	cfg.Transport = proto
 	if strings.TrimSpace(cfg.ListenAddr) == "" {
 		cfg.ListenAddr = DefaultExposeListen
 	}
@@ -298,6 +357,7 @@ func NewExposer(cfg ExposeConfig) (*Exposer, error) {
 	node, err := transport.NewNode(transport.NodeConfig{
 		PrivateKey:       cfg.Identity.PrivateKey,
 		MeshID:           cfg.MeshID,
+		Transport:        cfg.Transport,
 		ListenAddr:       cfg.ListenAddr,
 		ACL:              cfg.ACL,
 		EnablePQC:        cfg.EnablePQC,
@@ -408,6 +468,7 @@ type ConnectConfig struct {
 	RemoteAddr       string
 	Peer             string
 	ListenAddr       string
+	Transport        string
 	MeshID           [32]byte
 	EnablePQC        bool
 	HandshakeTimeout time.Duration
@@ -448,6 +509,11 @@ func NewConnector(cfg ConnectConfig) (*Connector, error) {
 	if err != nil {
 		return nil, err
 	}
+	proto, err := transport.NormalizeTransport(cfg.Transport)
+	if err != nil {
+		return nil, err
+	}
+	cfg.Transport = proto
 	if strings.TrimSpace(cfg.ListenAddr) == "" {
 		cfg.ListenAddr = DefaultConnectListen
 	}
@@ -639,10 +705,20 @@ func (c *Connector) getOrDialSession(ctx context.Context) (*yamux.Session, error
 	}
 	c.mu.Unlock()
 
-	dialer := net.Dialer{Timeout: c.cfg.DialTimeout}
-	rawConn, err := dialer.DialContext(ctx, "tcp", c.cfg.RemoteAddr)
+	var (
+		rawConn net.Conn
+		err     error
+	)
+	if c.cfg.Transport == transport.TransportQUIC {
+		dialCtx, dialCancel := context.WithTimeout(ctx, c.cfg.DialTimeout)
+		rawConn, err = transport.DialQUIC(dialCtx, c.cfg.RemoteAddr, c.cfg.Identity.PrivateKey)
+		dialCancel()
+	} else {
+		dialer := net.Dialer{Timeout: c.cfg.DialTimeout}
+		rawConn, err = dialer.DialContext(ctx, "tcp", c.cfg.RemoteAddr)
+	}
 	if err != nil {
-		return nil, fmt.Errorf("tunnel: dial remote %s: %w", c.cfg.RemoteAddr, err)
+		return nil, fmt.Errorf("tunnel: dial remote %s (%s): %w", c.cfg.RemoteAddr, c.cfg.Transport, err)
 	}
 
 	var hsRes *transport.HandshakeResult

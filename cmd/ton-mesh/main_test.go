@@ -330,3 +330,97 @@ func TestCLIExposeAndConnectEndToEnd(t *testing.T) {
 	<-connErrCh
 	<-exposeErrCh
 }
+
+func TestCLIExposeAndConnectQUIC(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, "cli-quic:%s", r.URL.Path)
+	}))
+	defer backend.Close()
+	targetAddr := strings.TrimPrefix(backend.URL, "http://")
+
+	tmpDir := t.TempDir()
+	srvKey := filepath.Join(tmpDir, "srv.key")
+	cliKey := filepath.Join(tmpDir, "cli.key")
+	srvID, _ := identity.Generate()
+	cliID, _ := identity.Generate()
+	_ = srvID.SaveToFile(srvKey)
+	_ = cliID.SaveToFile(cliKey)
+
+	aclPath := filepath.Join(tmpDir, "static.yaml")
+	aclDoc := fmt.Sprintf("allowed_peers:\n  - adnl_id: %s\n    name: laptop\n", cliID.ADNLID.Hex())
+	if err := os.WriteFile(aclPath, []byte(aclDoc), 0o600); err != nil {
+		t.Fatalf("write static.yaml: %v", err)
+	}
+
+	exposeCtx, exposeCancel := context.WithCancel(ctx)
+	defer exposeCancel()
+	exposeReady := make(chan string, 1)
+	exposeErrCh := make(chan error, 1)
+	var expOut, expErr bytes.Buffer
+	go func() {
+		exposeErrCh <- runExpose(exposeCtx, []string{
+			"--target", targetAddr,
+			"--listen", "127.0.0.1:0",
+			"--transport", "quic",
+			"--key", srvKey,
+			"--acl", aclPath,
+			"--pqc",
+		}, &expOut, &expErr, func(addr string) {
+			exposeReady <- addr
+		})
+	}()
+
+	var exposeAddr string
+	select {
+	case exposeAddr = <-exposeReady:
+	case err := <-exposeErrCh:
+		t.Fatalf("runExpose(quic) exited early: %v (stderr=%s)", err, expErr.String())
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for expose(quic)")
+	}
+
+	connCtx, connCancel := context.WithCancel(ctx)
+	defer connCancel()
+	connReady := make(chan string, 1)
+	connErrCh := make(chan error, 1)
+	var connOut, connErr bytes.Buffer
+	go func() {
+		connErrCh <- runConnect(connCtx, []string{
+			"--remote", exposeAddr,
+			"--peer", srvID.ADNLID.Hex(),
+			"--listen", "127.0.0.1:0",
+			"--transport", "quic",
+			"--key", cliKey,
+			"--pqc",
+		}, &connOut, &connErr, func(addr string) {
+			connReady <- addr
+		})
+	}()
+
+	var localAddr string
+	select {
+	case localAddr = <-connReady:
+	case err := <-connErrCh:
+		t.Fatalf("runConnect(quic) exited early: %v (stderr=%s)", err, connErr.String())
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for connect(quic)")
+	}
+
+	resp, err := (&http.Client{Timeout: 4 * time.Second}).Get("http://" + localAddr + "/status")
+	if err != nil {
+		t.Fatalf("GET via CLI QUIC tunnel: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if string(body) != "cli-quic:/status" {
+		t.Fatalf("got %q, want cli-quic:/status", string(body))
+	}
+
+	connCancel()
+	exposeCancel()
+	<-connErrCh
+	<-exposeErrCh
+}

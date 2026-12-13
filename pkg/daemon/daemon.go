@@ -102,6 +102,7 @@ type Status struct {
 	MeshIP         string   `json:"mesh_ip"`
 	NodeName       string   `json:"node_name"`
 	MeshName       string   `json:"mesh_name"`
+	Transport      string   `json:"transport,omitempty"`
 	ListenAddr     string   `json:"listen_addr"`
 	ControlAddr    string   `json:"control_addr"`
 	SOCKS5Addr     string   `json:"socks5_addr"`
@@ -184,6 +185,11 @@ func New(cfg *config.Config, opts ...Option) (*Daemon, error) {
 
 	// Snapshot config to avoid caller mutation races.
 	cfgCopy := *cfg
+	proto, err := transport.NormalizeTransport(cfgCopy.Transport)
+	if err != nil {
+		return nil, fmt.Errorf("daemon: %w", err)
+	}
+	cfgCopy.Transport = proto
 	meshID, err := cfgCopy.ResolveMeshID()
 	if err != nil {
 		return nil, fmt.Errorf("daemon: %w", err)
@@ -367,6 +373,7 @@ func (d *Daemon) initTransportAndRouter() error {
 	node, err := transport.NewNode(transport.NodeConfig{
 		PrivateKey:         d.id.PrivateKey,
 		MeshID:             d.meshID,
+		Transport:          d.cfg.Transport,
 		ListenAddr:         d.cfg.ListenAddr,
 		ACL:                d.aclProvider,
 		Discovery:          d.discovery,
@@ -518,6 +525,14 @@ func (d *Daemon) initNetworkProviders(ctx context.Context) error {
 		var aclOpts []acl.TONContractOption
 		if salt := d.cfg.EffectiveBlindSalt(); len(salt) > 0 {
 			aclOpts = append(aclOpts, acl.WithBlindSalt(salt))
+		}
+		if col := strings.TrimSpace(d.cfg.ACL.NFTCollection); col != "" {
+			aclOpts = append(aclOpts, acl.WithNFTCollection(col))
+		}
+		if peerNFTs, err := d.cfg.ToPeerNFTBindings(); err != nil {
+			return fmt.Errorf("daemon: parse peer NFT bindings: %w", err)
+		} else if len(peerNFTs) > 0 {
+			aclOpts = append(aclOpts, acl.WithPeerNFTs(peerNFTs))
 		}
 		var (
 			tonACL *acl.TONContractACL
@@ -943,6 +958,7 @@ func (d *Daemon) Status() Status {
 		MeshIP:         d.id.MeshIP.String(),
 		NodeName:       d.cfg.NodeName,
 		MeshName:       d.cfg.MeshName,
+		Transport:      d.cfg.Transport,
 		ListenAddr:     d.ListenAddr(),
 		ControlAddr:    d.ControlAddr(),
 		SOCKS5Addr:     d.SOCKS5Addr(),

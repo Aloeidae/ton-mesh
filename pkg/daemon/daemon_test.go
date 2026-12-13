@@ -256,3 +256,54 @@ func TestAllowedLocalTargetsCheck(t *testing.T) {
 		t.Fatalf("expected wildcard to allow all")
 	}
 }
+
+func TestDaemonQUICTransport(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	idA, _ := identity.Generate()
+	idB, _ := identity.Generate()
+	memDisc := discovery.NewMemoryDiscovery()
+	openACL := acl.NewStaticACL(acl.WithOpenMode(true))
+
+	dA, err := New(&config.Config{
+		MeshName:    "quic.ton",
+		NodeName:    "alpha.quic.ton",
+		Transport:   config.TransportQUIC,
+		ListenAddr:  "127.0.0.1:0",
+		ControlAddr: "127.0.0.1:0",
+	}, WithIdentity(idA), WithACLProvider(openACL), WithDiscoveryProvider(memDisc))
+	if err != nil {
+		t.Fatalf("New dA: %v", err)
+	}
+	defer func() { _ = dA.Close() }()
+
+	dB, err := New(&config.Config{
+		MeshName:   "quic.ton",
+		NodeName:   "beta.quic.ton",
+		Transport:  config.TransportQUIC,
+		ListenAddr: "127.0.0.1:0",
+	}, WithIdentity(idB), WithACLProvider(openACL), WithDiscoveryProvider(memDisc))
+	if err != nil {
+		t.Fatalf("New dB: %v", err)
+	}
+	defer func() { _ = dB.Close() }()
+
+	if err := dA.Start(ctx); err != nil {
+		t.Fatalf("Start dA: %v", err)
+	}
+	if err := dB.Start(ctx); err != nil {
+		t.Fatalf("Start dB: %v", err)
+	}
+	_ = dA.DiscoverNow(ctx)
+
+	st := dA.Status()
+	if st.Transport != config.TransportQUIC {
+		t.Fatalf("Status.Transport = %q, want quic", st.Transport)
+	}
+
+	rtt, err := dA.Transport().Ping(ctx, idB.ADNLID)
+	if err != nil || rtt <= 0 {
+		t.Fatalf("daemon QUIC ping failed: rtt=%v err=%v", rtt, err)
+	}
+}
