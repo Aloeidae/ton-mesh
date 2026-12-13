@@ -3,7 +3,10 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,10 +18,12 @@ import (
 	"time"
 
 	"github.com/Aloeidae/ton-mesh/pkg/acl"
+	"github.com/Aloeidae/ton-mesh/pkg/auth"
 	"github.com/Aloeidae/ton-mesh/pkg/config"
 	"github.com/Aloeidae/ton-mesh/pkg/daemon"
 	"github.com/Aloeidae/ton-mesh/pkg/discovery"
 	"github.com/Aloeidae/ton-mesh/pkg/identity"
+	"github.com/xssnick/tonutils-go/address"
 )
 
 func TestCLIVersionKeygenAndInit(t *testing.T) {
@@ -423,4 +428,117 @@ func TestCLIExposeAndConnectQUIC(t *testing.T) {
 	exposeCancel()
 	<-connErrCh
 	<-exposeErrCh
+}
+
+func TestCLICertSignAndLogin(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	tmpDir := t.TempDir()
+	deviceKeyPath := filepath.Join(tmpDir, "device.key")
+	deviceID, err := identity.Generate()
+	if err != nil {
+		t.Fatalf("identity.Generate: %v", err)
+	}
+	if err := deviceID.SaveToFile(deviceKeyPath); err != nil {
+		t.Fatalf("SaveToFile: %v", err)
+	}
+
+	walletPub, walletPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("ed25519.GenerateKey: %v", err)
+	}
+	meshAddr := address.NewAddress(0, 0, bytes.Repeat([]byte{0x11}, 32)).Bounce(true).Testnet(false).String()
+	nftAddr := address.NewAddress(0, 0, bytes.Repeat([]byte{0x22}, 32)).Bounce(true).Testnet(false).String()
+	walletAddr := address.NewAddress(0, 0, bytes.Repeat([]byte{0x33}, 32)).Bounce(true).Testnet(false).String()
+
+	// Test cert-sign CLI with direct_ed25519.
+	certPath := filepath.Join(tmpDir, "direct-cert.json")
+	var out, errOut bytes.Buffer
+	if code := run([]string{
+		"cert-sign",
+		"--key", deviceKeyPath,
+		"--acl-contract", meshAddr,
+		"--nft", nftAddr,
+		"--wallet", walletAddr,
+		"--wallet-seed-hex", hex.EncodeToString(walletPriv.Seed()),
+		"--ttl", "24h",
+		"--out", certPath,
+	}, &out, &errOut); code != 0 {
+		t.Fatalf("cert-sign failed (%d): %s", code, errOut.String())
+	}
+	loadedCert, err := auth.LoadDeviceCert(certPath)
+	if err != nil {
+		t.Fatalf("LoadDeviceCert: %v", err)
+	}
+	if err := loadedCert.VerifyCrypto(time.Now().UTC(), meshAddr, deviceID.ADNLID); err != nil {
+		t.Fatalf("cert-sign VerifyCrypto: %v", err)
+	}
+
+	// Test login CLI local server flow.
+	loginOutPath := filepath.Join(tmpDir, "login-cert.json")
+	loginReady := make(chan string, 1)
+	loginErrCh := make(chan error, 1)
+	var loginOut, loginErr bytes.Buffer
+	go func() {
+		loginErrCh <- runLogin(ctx, []string{
+			"--key", deviceKeyPath,
+			"--acl-contract", meshAddr,
+			"--nft", nftAddr,
+			"--out", loginOutPath,
+			"--listen", "127.0.0.1:0",
+			"--no-open",
+		}, &loginOut, &loginErr, func(u string) {
+			loginReady <- u
+		})
+	}()
+
+	var loginURL string
+	select {
+	case loginURL = <-loginReady:
+	case err := <-loginErrCh:
+		t.Fatalf("runLogin exited early: %v (stderr=%s)", err, loginErr.String())
+	case <-ctx.Done():
+		t.Fatalf("timed out waiting for login server")
+	}
+
+	chResp, err := http.Get(loginURL + "/api/challenge")
+	if err != nil || chResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /api/challenge: resp=%v err=%v", chResp, err)
+	}
+	var ch auth.LoginChallenge
+	if err := json.NewDecoder(chResp.Body).Decode(&ch); err != nil {
+		t.Fatalf("decode challenge: %v", err)
+	}
+	_ = chResp.Body.Close()
+
+	now := time.Now().UTC()
+	signed, err := auth.SignTonProofV2DeviceCert(walletPriv, walletAddr, meshAddr, deviceID.ADNLID, nftAddr, "127.0.0.1", now.Unix(), ch.ExpiresAt)
+	if err != nil {
+		t.Fatalf("SignTonProofV2DeviceCert: %v", err)
+	}
+	reqBody, _ := json.Marshal(map[string]any{
+		"wallet_address": walletAddr,
+		"wallet_pubkey":  hex.EncodeToString(walletPub),
+		"domain":         signed.Domain,
+		"timestamp":      signed.Timestamp,
+		"payload":        signed.Payload,
+		"signature":      signed.Signature,
+	})
+	postResp, err := http.Post(loginURL+"/api/complete", "application/json", bytes.NewReader(reqBody))
+	if err != nil || postResp.StatusCode != http.StatusOK {
+		t.Fatalf("POST /api/complete: resp=%v err=%v", postResp, err)
+	}
+	_ = postResp.Body.Close()
+
+	if err := <-loginErrCh; err != nil {
+		t.Fatalf("runLogin returned error: %v", err)
+	}
+	savedLoginCert, err := auth.LoadDeviceCert(loginOutPath)
+	if err != nil {
+		t.Fatalf("LoadDeviceCert(login): %v", err)
+	}
+	if err := savedLoginCert.VerifyCrypto(time.Now().UTC(), meshAddr, deviceID.ADNLID); err != nil {
+		t.Fatalf("saved login cert invalid: %v", err)
+	}
 }

@@ -2,6 +2,8 @@ package tunnel
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/hex"
 	"fmt"
 	"io"
@@ -17,6 +19,7 @@ import (
 	"time"
 
 	"github.com/Aloeidae/ton-mesh/pkg/acl"
+	"github.com/Aloeidae/ton-mesh/pkg/auth"
 	"github.com/Aloeidae/ton-mesh/pkg/identity"
 	"github.com/Aloeidae/ton-mesh/pkg/transport"
 	"github.com/Aloeidae/ton-mesh/pkg/types"
@@ -569,5 +572,337 @@ func TestExposeAndConnectQUICWithPQCAndACL(t *testing.T) {
 	}
 	if err := intruderConn.VerifyConnection(ctx); err == nil {
 		t.Fatalf("expected unauthorized peer rejected over QUIC")
+	}
+}
+
+type mockZeroYAMLTONGetter struct {
+	mu            sync.Mutex
+	nftCollection *address.Address
+	wallets       map[string]ed25519.PublicKey
+	nftOwners     map[string]*address.Address
+	revoked       map[string]bool
+}
+
+func (m *mockZeroYAMLTONGetter) CurrentMasterchainInfo(ctx context.Context) (*ton.BlockIDExt, error) {
+	return &ton.BlockIDExt{Workchain: -1, SeqNo: 200}, nil
+}
+
+func (m *mockZeroYAMLTONGetter) RunGetMethod(ctx context.Context, blockInfo *ton.BlockIDExt, addr *address.Address, method string, params ...interface{}) (*ton.ExecutionResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	switch method {
+	case acl.GetterGetMeshInfo:
+		ownerSlice := cell.BeginCell().MustStoreAddr(address.NewAddress(0, 0, make([]byte, 32))).EndCell().BeginParse()
+		colSlice := cell.BeginCell().MustStoreAddr(m.nftCollection).EndCell().BeginParse()
+		return ton.NewExecutionResult([]any{
+			ownerSlice,
+			big.NewInt(1),
+			big.NewInt(int64(acl.MeshModeNFTGated)),
+			colSlice,
+		}), nil
+	case acl.GetterGetPeer:
+		key := params[0].(*big.Int).String()
+		if m.revoked[key] {
+			return ton.NewExecutionResult([]any{
+				big.NewInt(-1), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(-1),
+			}), nil
+		}
+		return ton.NewExecutionResult([]any{
+			big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0), big.NewInt(0),
+		}), nil
+	case acl.GetterIsAuthorized:
+		key := params[0].(*big.Int).String()
+		if m.revoked[key] {
+			return ton.NewExecutionResult([]any{big.NewInt(0)}), nil
+		}
+		return ton.NewExecutionResult([]any{big.NewInt(-1)}), nil
+	case acl.GetterGetPublicKey:
+		pub, ok := m.wallets[addr.StringRaw()]
+		if !ok {
+			return nil, fmt.Errorf("wallet %s not found", addr.String())
+		}
+		return ton.NewExecutionResult([]any{new(big.Int).SetBytes(pub)}), nil
+	case acl.GetterGetNFTData:
+		owner, ok := m.nftOwners[addr.StringRaw()]
+		if !ok {
+			return nil, fmt.Errorf("nft %s not found", addr.String())
+		}
+		colSlice := cell.BeginCell().MustStoreAddr(m.nftCollection).EndCell().BeginParse()
+		ownerSlice := cell.BeginCell().MustStoreAddr(owner).EndCell().BeginParse()
+		return ton.NewExecutionResult([]any{
+			big.NewInt(-1),
+			big.NewInt(1),
+			colSlice,
+			ownerSlice,
+			cell.BeginCell().EndCell(),
+		}), nil
+	default:
+		return nil, fmt.Errorf("unexpected getter %s", method)
+	}
+}
+
+func makeTunnelTONAddr(b byte) *address.Address {
+	raw := make([]byte, 32)
+	for i := range raw {
+		raw[i] = b
+	}
+	return address.NewAddress(0, 0, raw).Bounce(true).Testnet(false)
+}
+
+func TestExposeAndConnectZeroYAMLNFTDeviceCert(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprintf(w, "zero-yaml-ok:%s", r.URL.Path)
+	}))
+	defer backend.Close()
+	targetAddr := strings.TrimPrefix(backend.URL, "http://")
+
+	contractAddr := makeTunnelTONAddr(0x01)
+	otherContractAddr := makeTunnelTONAddr(0x02)
+	collectionAddr := makeTunnelTONAddr(0x10)
+	bobWalletAddr := makeTunnelTONAddr(0x20)
+	charlieWalletAddr := makeTunnelTONAddr(0x21)
+	bobNFTAddr := makeTunnelTONAddr(0x30)
+
+	bobWalletPub, bobWalletPriv, _ := ed25519.GenerateKey(rand.Reader)
+	_, eveWalletPriv, _ := ed25519.GenerateKey(rand.Reader)
+
+	srvID, _ := identity.Generate()
+	bobTonProofID, _ := identity.Generate()
+	bobDirectID, _ := identity.Generate()
+	eveID, _ := identity.Generate()
+	revokedID, _ := identity.Generate()
+
+	now := time.Now().UTC()
+	var clockMu sync.Mutex
+	curTime := now
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curTime
+	}
+
+	mockGetter := &mockZeroYAMLTONGetter{
+		nftCollection: collectionAddr,
+		wallets: map[string]ed25519.PublicKey{
+			bobWalletAddr.StringRaw(): bobWalletPub,
+		},
+		nftOwners: map[string]*address.Address{
+			bobNFTAddr.StringRaw(): bobWalletAddr,
+		},
+		revoked: map[string]bool{
+			revokedID.ADNLID.Uint256BigInt().String(): true,
+		},
+	}
+
+	// Server configured ONLY with MeshACL contract (ZERO allowed_peers / PeerNFTs).
+	contractACL, err := acl.NewTONContractACL(acl.TONContractACLConfig{
+		ContractAddress: contractAddr,
+		Client:          mockGetter,
+		CacheTTL:        30 * time.Second,
+		Clock:           clock,
+	})
+	if err != nil {
+		t.Fatalf("NewTONContractACL: %v", err)
+	}
+
+	exposer, err := NewExposer(ExposeConfig{
+		Identity:        srvID,
+		TargetAddr:      targetAddr,
+		ListenAddr:      "127.0.0.1:0",
+		ACL:             contractACL,
+		EnablePQC:       true,
+		EnforceInterval: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewExposer: %v", err)
+	}
+	if err := exposer.Start(ctx); err != nil {
+		t.Fatalf("Exposer.Start: %v", err)
+	}
+	defer func() { _ = exposer.Close() }()
+
+	// 1. Valid ton_proof_v2 DeviceCert connects and proxies HTTP.
+	bobTonProofCert, err := auth.SignTonProofV2DeviceCert(
+		bobWalletPriv, bobWalletAddr.String(), contractAddr.String(),
+		bobTonProofID.ADNLID, bobNFTAddr.String(), "127.0.0.1:19448",
+		now.Unix(), now.Add(time.Hour).Unix(),
+	)
+	if err != nil {
+		t.Fatalf("SignTonProofV2DeviceCert: %v", err)
+	}
+	connTonProof, err := NewConnector(ConnectConfig{
+		Identity:   bobTonProofID,
+		DeviceCert: bobTonProofCert,
+		RemoteAddr: exposer.ListenAddr(),
+		Peer:       srvID.ADNLID.Hex(),
+		ListenAddr: "127.0.0.1:0",
+		EnablePQC:  true,
+	})
+	if err != nil {
+		t.Fatalf("NewConnector(ton_proof): %v", err)
+	}
+	if err := connTonProof.Start(ctx); err != nil {
+		t.Fatalf("Connector(ton_proof).Start: %v", err)
+	}
+	defer func() { _ = connTonProof.Close() }()
+
+	httpClient := &http.Client{Timeout: 3 * time.Second}
+	resp, err := httpClient.Get("http://" + connTonProof.ListenAddr() + "/ton-proof")
+	if err != nil {
+		t.Fatalf("HTTP GET via ton_proof_v2 DeviceCert: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if string(body) != "zero-yaml-ok:/ton-proof" {
+		t.Fatalf("got %q, want zero-yaml-ok:/ton-proof", string(body))
+	}
+
+	// 2. Valid direct_ed25519 DeviceCert also connects and proxies HTTP.
+	bobDirectCert, err := auth.SignDirectDeviceCert(
+		bobWalletPriv, bobWalletAddr.String(), contractAddr.String(),
+		bobDirectID.ADNLID, bobNFTAddr.String(),
+		now.Unix(), now.Add(time.Hour).Unix(),
+	)
+	if err != nil {
+		t.Fatalf("SignDirectDeviceCert: %v", err)
+	}
+	connDirect, err := NewConnector(ConnectConfig{
+		Identity:   bobDirectID,
+		DeviceCert: bobDirectCert,
+		RemoteAddr: exposer.ListenAddr(),
+		Peer:       srvID.ADNLID.Hex(),
+		ListenAddr: "127.0.0.1:0",
+		EnablePQC:  true,
+	})
+	if err != nil {
+		t.Fatalf("NewConnector(direct): %v", err)
+	}
+	if err := connDirect.Start(ctx); err != nil {
+		t.Fatalf("Connector(direct).Start: %v", err)
+	}
+	defer func() { _ = connDirect.Close() }()
+
+	resp2, err := httpClient.Get("http://" + connDirect.ListenAddr() + "/direct")
+	if err != nil {
+		t.Fatalf("HTTP GET via direct_ed25519 DeviceCert: %v", err)
+	}
+	body2, _ := io.ReadAll(resp2.Body)
+	_ = resp2.Body.Close()
+	if string(body2) != "zero-yaml-ok:/direct" {
+		t.Fatalf("got %q, want zero-yaml-ok:/direct", string(body2))
+	}
+
+	// 3. Replay attack: Eve steals Bob's valid DeviceCert and connects with Eve's device key.
+	replayConn, _ := NewConnector(ConnectConfig{
+		Identity:   eveID,
+		DeviceCert: bobTonProofCert,
+		RemoteAddr: exposer.ListenAddr(),
+		Peer:       srvID.ADNLID.Hex(),
+		ListenAddr: "127.0.0.1:0",
+		EnablePQC:  true,
+	})
+	if err := replayConn.VerifyConnection(ctx); err == nil {
+		t.Fatalf("expected stolen cert replay from Eve to be rejected")
+	}
+
+	// 4. Forged wallet key: Eve signs with random keypair claiming Bob's wallet address.
+	forgedCert, _ := auth.SignDirectDeviceCert(
+		eveWalletPriv, bobWalletAddr.String(), contractAddr.String(),
+		eveID.ADNLID, bobNFTAddr.String(),
+		now.Unix(), now.Add(time.Hour).Unix(),
+	)
+	forgedConn, _ := NewConnector(ConnectConfig{
+		Identity:   eveID,
+		DeviceCert: forgedCert,
+		RemoteAddr: exposer.ListenAddr(),
+		Peer:       srvID.ADNLID.Hex(),
+		ListenAddr: "127.0.0.1:0",
+		EnablePQC:  true,
+	})
+	if err := forgedConn.VerifyConnection(ctx); err == nil {
+		t.Fatalf("expected forged wallet key cert to be rejected")
+	}
+
+	// 5. Expired cert and wrong mesh contract cert are rejected.
+	expiredCert, _ := auth.SignDirectDeviceCert(
+		bobWalletPriv, bobWalletAddr.String(), contractAddr.String(),
+		eveID.ADNLID, bobNFTAddr.String(),
+		now.Add(-2*time.Hour).Unix(), now.Add(-time.Minute).Unix(),
+	)
+	expiredConn, _ := NewConnector(ConnectConfig{
+		Identity:   eveID,
+		DeviceCert: expiredCert,
+		RemoteAddr: exposer.ListenAddr(),
+		Peer:       srvID.ADNLID.Hex(),
+		ListenAddr: "127.0.0.1:0",
+		EnablePQC:  true,
+	})
+	if err := expiredConn.VerifyConnection(ctx); err == nil {
+		t.Fatalf("expected expired cert to be rejected")
+	}
+
+	wrongMeshCert, _ := auth.SignDirectDeviceCert(
+		bobWalletPriv, bobWalletAddr.String(), otherContractAddr.String(),
+		eveID.ADNLID, bobNFTAddr.String(),
+		now.Unix(), now.Add(time.Hour).Unix(),
+	)
+	wrongMeshConn, _ := NewConnector(ConnectConfig{
+		Identity:   eveID,
+		DeviceCert: wrongMeshCert,
+		RemoteAddr: exposer.ListenAddr(),
+		Peer:       srvID.ADNLID.Hex(),
+		ListenAddr: "127.0.0.1:0",
+		EnablePQC:  true,
+	})
+	if err := wrongMeshConn.VerifyConnection(ctx); err == nil {
+		t.Fatalf("expected wrong mesh contract cert to be rejected")
+	}
+
+	// 6. Revoked device in MeshACL is rejected even with valid NFT + valid DeviceCert.
+	revokedCert, _ := auth.SignDirectDeviceCert(
+		bobWalletPriv, bobWalletAddr.String(), contractAddr.String(),
+		revokedID.ADNLID, bobNFTAddr.String(),
+		now.Unix(), now.Add(time.Hour).Unix(),
+	)
+	revokedConn, _ := NewConnector(ConnectConfig{
+		Identity:   revokedID,
+		DeviceCert: revokedCert,
+		RemoteAddr: exposer.ListenAddr(),
+		Peer:       srvID.ADNLID.Hex(),
+		ListenAddr: "127.0.0.1:0",
+		EnablePQC:  true,
+	})
+	if err := revokedConn.VerifyConnection(ctx); err == nil {
+		t.Fatalf("expected revoked device to be rejected despite valid NFT cert")
+	}
+
+	// 7. NFT transfer away from Bob severs active session on EnforceACLNow and blocks reconnects.
+	mockGetter.mu.Lock()
+	mockGetter.nftOwners[bobNFTAddr.StringRaw()] = charlieWalletAddr
+	mockGetter.mu.Unlock()
+	clockMu.Lock()
+	curTime = curTime.Add(45 * time.Second)
+	clockMu.Unlock()
+
+	if err := exposer.EnforceACLNow(ctx); err != nil {
+		t.Fatalf("EnforceACLNow: %v", err)
+	}
+	if len(exposer.ConnectedPeers()) != 0 {
+		t.Fatalf("expected active sessions dropped after NFT transfer, still connected: %d", len(exposer.ConnectedPeers()))
+	}
+
+	afterTransferConn, _ := NewConnector(ConnectConfig{
+		Identity:   bobTonProofID,
+		DeviceCert: bobTonProofCert,
+		RemoteAddr: exposer.ListenAddr(),
+		Peer:       srvID.ADNLID.Hex(),
+		ListenAddr: "127.0.0.1:0",
+		EnablePQC:  true,
+	})
+	if err := afterTransferConn.VerifyConnection(ctx); err == nil {
+		t.Fatalf("expected Bob rejected after NFT transfer to Charlie")
 	}
 }

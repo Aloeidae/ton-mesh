@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/hashicorp/yamux"
+	"github.com/Aloeidae/ton-mesh/pkg/auth"
 	"github.com/Aloeidae/ton-mesh/pkg/relay"
 	"github.com/Aloeidae/ton-mesh/pkg/types"
 )
@@ -49,6 +50,7 @@ type NodeConfig struct {
 	Transport          string
 	ListenAddr         string
 	ACL                types.ACLProvider
+	DeviceCert         *auth.DeviceCert
 	Discovery          types.DiscoveryProvider
 	RelayAddrs         []string
 	RelayPool          *relay.RelayPool
@@ -69,6 +71,7 @@ type peerSession struct {
 	endpoint       string
 	viaRelay       bool
 	connectedSince time.Time
+	deviceCert     *auth.DeviceCert
 
 	encConn *EncryptedConn
 	yamux   *yamux.Session
@@ -451,9 +454,9 @@ func (n *Node) handleInboundConn(ctx context.Context, conn net.Conn, endpoint st
 		err error
 	)
 	if n.cfg.EnablePQC {
-		res, err = ServerHandshakePQC(ctx, conn, n.cfg.PrivateKey, n.cfg.MeshID, n.cfg.ACL, n.cfg.HandshakeTimeout)
+		res, err = ServerHandshakePQCWithCert(ctx, conn, n.cfg.PrivateKey, n.cfg.MeshID, n.cfg.ACL, n.cfg.DeviceCert, n.cfg.HandshakeTimeout)
 	} else {
-		res, err = ServerHandshake(ctx, conn, n.cfg.PrivateKey, n.cfg.MeshID, n.cfg.ACL, n.cfg.HandshakeTimeout)
+		res, err = ServerHandshakeWithCert(ctx, conn, n.cfg.PrivateKey, n.cfg.MeshID, n.cfg.ACL, n.cfg.DeviceCert, n.cfg.HandshakeTimeout)
 	}
 	if err != nil {
 		_ = conn.Close()
@@ -472,6 +475,7 @@ func (n *Node) handleInboundConn(ctx context.Context, conn net.Conn, endpoint st
 		endpoint:       endpoint,
 		viaRelay:       viaRelay,
 		connectedSince: time.Now(),
+		deviceCert:     res.RemoteCert,
 		encConn:        res.Conn,
 		yamux:          ymxSess,
 	}
@@ -730,9 +734,24 @@ func (n *Node) getOrDialSession(ctx context.Context, target types.ADNLID) (*peer
 	}
 	n.mu.Unlock()
 
-	peerInfo, err := checkACL(ctx, n.cfg.ACL, target)
-	if err != nil {
-		return nil, err
+	var peerInfo *types.PeerInfo
+	if n.cfg.ACL != nil {
+		dec, aclErr := n.cfg.ACL.IsAuthorized(ctx, target)
+		if aclErr != nil {
+			return nil, fmt.Errorf("%w: %v", ErrUnauthorized, aclErr)
+		}
+		if dec != nil && dec.Allowed {
+			peerInfo = dec.Peer
+		} else if dec != nil && dec.NeedsCert && n.cfg.DeviceCert != nil {
+			// Defer peer cert verification to ClientHandshakeWithCert.
+			peerInfo = dec.Peer
+		} else {
+			reason := "denied"
+			if dec != nil && dec.Reason != "" {
+				reason = dec.Reason
+			}
+			return nil, fmt.Errorf("%w: %s", ErrUnauthorized, reason)
+		}
 	}
 
 	directEndpoints, relayEndpoints, discoveredName, discoveredIP := n.resolveTargetRoutes(ctx, target, peerInfo)
@@ -795,11 +814,14 @@ func (n *Node) getOrDialSession(ctx context.Context, target types.ADNLID) (*peer
 		return nil, fmt.Errorf("%w: %s", ErrNoEndpoints, target.ShortHex())
 	}
 
-	var hsRes *HandshakeResult
+	var (
+		hsRes *HandshakeResult
+		err   error
+	)
 	if n.cfg.EnablePQC {
-		hsRes, err = ClientHandshakePQC(ctx, rawConn, n.cfg.PrivateKey, n.cfg.MeshID, n.cfg.ACL, target, n.cfg.HandshakeTimeout)
+		hsRes, err = ClientHandshakePQCWithCert(ctx, rawConn, n.cfg.PrivateKey, n.cfg.MeshID, n.cfg.ACL, target, n.cfg.DeviceCert, n.cfg.HandshakeTimeout)
 	} else {
-		hsRes, err = ClientHandshake(ctx, rawConn, n.cfg.PrivateKey, n.cfg.MeshID, n.cfg.ACL, target, n.cfg.HandshakeTimeout)
+		hsRes, err = ClientHandshakeWithCert(ctx, rawConn, n.cfg.PrivateKey, n.cfg.MeshID, n.cfg.ACL, target, n.cfg.DeviceCert, n.cfg.HandshakeTimeout)
 	}
 	if err != nil {
 		_ = rawConn.Close()
@@ -819,6 +841,7 @@ func (n *Node) getOrDialSession(ctx context.Context, target types.ADNLID) (*peer
 		endpoint:       chosenEP,
 		viaRelay:       viaRelay,
 		connectedSince: time.Now(),
+		deviceCert:     hsRes.RemoteCert,
 		encConn:        hsRes.Conn,
 		yamux:          ymxSess,
 	}
@@ -1138,7 +1161,19 @@ func (n *Node) EnforceACL(ctx context.Context) error {
 
 	var firstErr error
 	for _, sess := range snapshot {
-		decision, err := n.cfg.ACL.IsAuthorized(ctx, sess.remoteID)
+		var (
+			decision *types.ACLDecision
+			err      error
+		)
+		if sess.deviceCert != nil {
+			if certACL, ok := n.cfg.ACL.(auth.CertACLProvider); ok {
+				decision, err = certACL.AuthorizeWithCert(ctx, sess.remoteID, sess.deviceCert)
+			} else {
+				decision, err = n.cfg.ACL.IsAuthorized(ctx, sess.remoteID)
+			}
+		} else {
+			decision, err = n.cfg.ACL.IsAuthorized(ctx, sess.remoteID)
+		}
 		if err != nil {
 			if firstErr == nil {
 				firstErr = err

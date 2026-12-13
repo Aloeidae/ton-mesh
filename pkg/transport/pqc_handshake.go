@@ -11,6 +11,7 @@ import (
 	"net"
 	"time"
 
+	"github.com/Aloeidae/ton-mesh/pkg/auth"
 	"github.com/Aloeidae/ton-mesh/pkg/types"
 	"golang.org/x/crypto/curve25519"
 	"golang.org/x/crypto/hkdf"
@@ -58,6 +59,20 @@ func ClientHandshakePQC(
 	expectedRemoteID types.ADNLID,
 	timeout time.Duration,
 ) (*HandshakeResult, error) {
+	return ClientHandshakePQCWithCert(ctx, conn, priv, meshID, acl, expectedRemoteID, nil, timeout)
+}
+
+// ClientHandshakePQCWithCert runs the v2 hybrid PQC handshake with optional DeviceCert attachment.
+func ClientHandshakePQCWithCert(
+	ctx context.Context,
+	conn net.Conn,
+	priv ed25519.PrivateKey,
+	meshID [32]byte,
+	acl types.ACLProvider,
+	expectedRemoteID types.ADNLID,
+	localCert *auth.DeviceCert,
+	timeout time.Duration,
+) (*HandshakeResult, error) {
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
@@ -91,15 +106,25 @@ func ClientHandshakePQC(
 		return nil, err
 	}
 
+	certWire, err := encodeOptionalCert(localCert)
+	if err != nil {
+		return nil, err
+	}
+
 	pub := priv.Public().(ed25519.PublicKey)
+	initVer := HandshakeVersionPQC
+	if len(certWire) > 0 {
+		initVer |= handshakeFlagDeviceCert
+	}
 	initHdr := helloMsg{
-		version: HandshakeVersionPQC,
+		version: initVer,
 		meshID:  meshID,
 		ephPub:  ephPub,
 		nonce:   nonce,
 	}
 	copy(initHdr.staticPub[:], pub)
 	initBytes := append(initHdr.marshal(), ekBytes...)
+	initBytes = append(initBytes, certWire...)
 
 	if _, err := conn.Write(initBytes); err != nil {
 		return nil, fmt.Errorf("transport: send pqc client hello: %w", err)
@@ -112,20 +137,37 @@ func ClientHandshakePQC(
 	if first[0] == handshakeReject {
 		return nil, fmt.Errorf("transport: remote rejected pqc handshake: %s", readRejectReason(conn))
 	}
-	if first[0] != HandshakeVersionPQC {
+	respBaseVer := first[0] &^ handshakeFlagDeviceCert
+	respHasCert := (first[0] & handshakeFlagDeviceCert) != 0
+	if respBaseVer != HandshakeVersionPQC {
 		return nil, fmt.Errorf("transport: unsupported pqc handshake version 0x%02x", first[0])
 	}
 
-	respBodyLen := helloSize + mlkem.CiphertextSize768
-	respPacket := make([]byte, respBodyLen+ed25519.SignatureSize)
-	respPacket[0] = first[0]
-	if _, err := io.ReadFull(conn, respPacket[1:]); err != nil {
+	respFixedLen := helloSize + mlkem.CiphertextSize768
+	respFixed := make([]byte, respFixedLen)
+	respFixed[0] = first[0]
+	if _, err := io.ReadFull(conn, respFixed[1:]); err != nil {
 		return nil, fmt.Errorf("transport: read pqc server hello: %w", err)
 	}
-	respBytes := respPacket[:respBodyLen]
-	respSig := respPacket[respBodyLen:]
+	respBytes := respFixed
 
-	respMsg, err := unmarshalHello(respBytes[:helloSize])
+	var remoteCert *auth.DeviceCert
+	if respHasCert {
+		var respCertWire []byte
+		remoteCert, respCertWire, err = readOptionalCert(conn)
+		if err != nil {
+			writeReject(conn, err.Error())
+			return nil, err
+		}
+		respBytes = append(respBytes, respCertWire...)
+	}
+
+	respSig := make([]byte, ed25519.SignatureSize)
+	if _, err := io.ReadFull(conn, respSig); err != nil {
+		return nil, fmt.Errorf("transport: read pqc server signature: %w", err)
+	}
+
+	respMsg, err := unmarshalHello(respFixed[:helloSize])
 	if err != nil {
 		return nil, err
 	}
@@ -145,7 +187,7 @@ func ClientHandshakePQC(
 		return nil, ErrInvalidHandshakeSig
 	}
 
-	peerInfo, err := checkACL(ctx, acl, remoteID)
+	peerInfo, err := checkACLWithCert(ctx, acl, remoteID, remoteCert)
 	if err != nil {
 		writeReject(conn, err.Error())
 		return nil, err
@@ -158,7 +200,7 @@ func ClientHandshakePQC(
 	}
 	defer clear(xSecret)
 
-	kemSecret, err := dk.Decapsulate(respBytes[helloSize:])
+	kemSecret, err := dk.Decapsulate(respFixed[helloSize:])
 	if err != nil {
 		writeReject(conn, "invalid ml-kem ciphertext")
 		return nil, fmt.Errorf("transport: ml-kem decapsulate: %w", err)
@@ -182,10 +224,11 @@ func ClientHandshakePQC(
 		return nil, err
 	}
 	return &HandshakeResult{
-		RemoteID:  remoteID,
-		RemotePub: remotePub,
-		PeerInfo:  peerInfo,
-		Conn:      encConn,
+		RemoteID:   remoteID,
+		RemotePub:  remotePub,
+		PeerInfo:   peerInfo,
+		RemoteCert: remoteCert,
+		Conn:       encConn,
 	}, nil
 }
 
@@ -196,6 +239,19 @@ func ServerHandshakePQC(
 	priv ed25519.PrivateKey,
 	meshID [32]byte,
 	acl types.ACLProvider,
+	timeout time.Duration,
+) (*HandshakeResult, error) {
+	return ServerHandshakePQCWithCert(ctx, conn, priv, meshID, acl, nil, timeout)
+}
+
+// ServerHandshakePQCWithCert runs the v2 responder hybrid PQC handshake with DeviceCert support.
+func ServerHandshakePQCWithCert(
+	ctx context.Context,
+	conn net.Conn,
+	priv ed25519.PrivateKey,
+	meshID [32]byte,
+	acl types.ACLProvider,
+	localCert *auth.DeviceCert,
 	timeout time.Duration,
 ) (*HandshakeResult, error) {
 	if timeout <= 0 {
@@ -214,18 +270,33 @@ func ServerHandshakePQC(
 		_ = conn.SetDeadline(time.Time{})
 	}()
 
-	initBytes := make([]byte, helloSize+mlkem.EncapsulationKeySize768)
-	if _, err := io.ReadFull(conn, initBytes); err != nil {
+	initFixed := make([]byte, helloSize+mlkem.EncapsulationKeySize768)
+	if _, err := io.ReadFull(conn, initFixed); err != nil {
 		return nil, fmt.Errorf("transport: read pqc client hello: %w", err)
 	}
-	initMsg, err := unmarshalHello(initBytes[:helloSize])
+	initMsg, err := unmarshalHello(initFixed[:helloSize])
 	if err != nil {
 		return nil, err
 	}
-	if initMsg.version != HandshakeVersionPQC {
+	clientBaseVer := initMsg.version &^ handshakeFlagDeviceCert
+	clientHasCert := (initMsg.version & handshakeFlagDeviceCert) != 0
+	if clientBaseVer != HandshakeVersionPQC {
 		writeReject(conn, "unsupported pqc handshake version")
 		return nil, fmt.Errorf("transport: unsupported pqc handshake version 0x%02x", initMsg.version)
 	}
+
+	initBytes := initFixed
+	var remoteCert *auth.DeviceCert
+	if clientHasCert {
+		var certWire []byte
+		remoteCert, certWire, err = readOptionalCert(conn)
+		if err != nil {
+			writeReject(conn, err.Error())
+			return nil, err
+		}
+		initBytes = append(initBytes, certWire...)
+	}
+
 	if initMsg.meshID != meshID {
 		writeReject(conn, ErrMeshIDMismatch.Error())
 		return nil, ErrMeshIDMismatch
@@ -233,13 +304,13 @@ func ServerHandshakePQC(
 
 	remotePub := ed25519.PublicKey(append([]byte(nil), initMsg.staticPub[:]...))
 	remoteID := DeriveADNLID(remotePub)
-	peerInfo, err := checkACL(ctx, acl, remoteID)
+	peerInfo, err := checkACLWithCert(ctx, acl, remoteID, remoteCert)
 	if err != nil {
 		writeReject(conn, err.Error())
 		return nil, err
 	}
 
-	ek, err := mlkem.NewEncapsulationKey768(initBytes[helloSize:])
+	ek, err := mlkem.NewEncapsulationKey768(initFixed[helloSize:])
 	if err != nil {
 		writeReject(conn, "invalid ml-kem encapsulation key")
 		return nil, fmt.Errorf("transport: parse ml-kem key: %w", err)
@@ -265,18 +336,31 @@ func ServerHandshakePQC(
 	}
 	defer clear(xSecret)
 
+	var respCertWire []byte
+	respVer := HandshakeVersionPQC
+	if localCert != nil && clientHasCert {
+		respCertWire, err = encodeOptionalCert(localCert)
+		if err != nil {
+			return nil, err
+		}
+		if len(respCertWire) > 0 {
+			respVer |= handshakeFlagDeviceCert
+		}
+	}
+
 	pub := priv.Public().(ed25519.PublicKey)
 	respMsg := helloMsg{
-		version: HandshakeVersionPQC,
+		version: respVer,
 		meshID:  meshID,
 		ephPub:  ephPub,
 		nonce:   nonce,
 	}
 	copy(respMsg.staticPub[:], pub)
 	respBytes := append(respMsg.marshal(), kemCT...)
+	respBytes = append(respBytes, respCertWire...)
 	respSig := ed25519.Sign(priv, respTranscriptDigest(initBytes, respBytes))
 
-	respPacket := append(respBytes, respSig...)
+	respPacket := append(append([]byte(nil), respBytes...), respSig...)
 	if _, err := conn.Write(respPacket); err != nil {
 		return nil, fmt.Errorf("transport: send pqc server hello: %w", err)
 	}
@@ -309,9 +393,10 @@ func ServerHandshakePQC(
 		return nil, err
 	}
 	return &HandshakeResult{
-		RemoteID:  remoteID,
-		RemotePub: remotePub,
-		PeerInfo:  peerInfo,
-		Conn:      encConn,
+		RemoteID:   remoteID,
+		RemotePub:  remotePub,
+		PeerInfo:   peerInfo,
+		RemoteCert: remoteCert,
+		Conn:       encConn,
 	}, nil
 }

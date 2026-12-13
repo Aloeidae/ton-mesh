@@ -201,13 +201,38 @@ blinded_id = SHA256("ton-mesh:acl:v1" || salt || ADNLID[0..32])   (32 bytes)
 
 Operators compute `blinded_id` offline via `ton-mesh acl-hash` and register it as the `adnlId` key in `MeshACL` (optionally setting `pubkey = 0` and `meshIp = 0`) so neither raw ADNL IDs nor public keys appear on-chain. When `BlindSalt` is empty, `TONContractACL` queries the raw `ADNLID` directly.
 
-### 3.6 On-Chain TEP-62 NFT Ownership Verification (`MODE_NFT_GATED`)
+### 3.6 On-Chain TEP-62 NFT Ownership & `DeviceCert` Verification (`MODE_NFT_GATED`)
 When `MeshACL.get_mesh_info()` returns `mode == 2` (`MODE_NFT_GATED`) or `acl.nft_collection` is configured, `TONContractACL` enforces live TEP-62 NFT verification after checking on-chain revocation and `is_authorized`:
 1. Resolves the expected collection address from `get_mesh_info().nft_collection` (and verifies consistency with `acl.nft_collection` if both are set).
-2. Looks up the peer's configured `nft_item` (and optional `nft_owner`) binding.
-3. Calls `get_nft_data()` on `nft_item` via `TONGetterClient.RunGetMethod` and parses `(init, index, collection, owner, content)`.
-4. Fails closed if `init == 0`, `collection != expectedCollection`, `owner` is `addr_none`, or `expectedOwner != ""` and `owner != expectedOwner`.
-5. Caches verification outcomes for `CacheTTL` and never caches liteserver RPC errors.
+2. If the connecting peer presents a `DeviceCert` in the handshake (`AuthorizeWithCert`), the server runs zero-YAML trustless verification:
+   - Calls `cert.VerifyCrypto(now, meshContract, peerADNLID)` to check version (`1`), expiry (`now <= expires_at`, `issued_at <= now + 5m`), device ADNL binding, mesh contract binding, and Ed25519 signature (`ton_proof_v2` or `direct_ed25519`).
+   - Calls standard TON wallet `get_public_key()` on `cert.wallet_address` via TON liteservers and compares the returned `uint256` against `cert.wallet_pubkey` (cached for `CacheTTL`).
+   - Calls TEP-62 `get_nft_data()` on `cert.nft_item_address` and verifies `init != 0`, `collection == expectedCollection`, and `owner == cert.wallet_address` (cached for `CacheTTL`).
+3. If no `DeviceCert` is presented, falls back to any static `peerNFTs` config binding, or denies fail-closed if none exists.
+4. Caches verified decisions for `min(CacheTTL, cert.expires_at - now)` and never caches liteserver RPC errors.
+
+### 3.7 `DeviceCert` Cryptographic Constructions (`pkg/auth/device_cert.go`)
+`DeviceCert` is bounded to `MaxDeviceCertBytes = 4096` bytes of JSON and supports two Ed25519 proof formats:
+
+1. **`ton_proof_v2` (TonConnect v2 `ton_proof` specification)**:
+   - Payload format (using canonical bounceable non-testnet base64url TON addresses):
+     ```text
+     payload = "ton-mesh:v1:" || canonical_mesh_contract || ":" || device_adnl_hex || ":" || canonical_nft_item_addr || ":" || expires_unix
+     ```
+   - Signing hash:
+     ```text
+     msg         = "ton-proof-item-v2/" || workchain_be32 || addr_hash_32 || domain_len_le32 || domain || timestamp_le64 || payload
+     full        = 0xff || 0xff || "ton-connect" || SHA256(msg)
+     signingHash = SHA256(full)
+     ```
+   - Verified with `Ed25519_Verify(wallet_pubkey, signingHash, signature)`.
+
+2. **`direct_ed25519` (Headless CLI/CI signing)**:
+   - Domain-separated digest:
+     ```text
+     digest = SHA256("ton-mesh:device-cert:v1\n" || canonical_mesh_contract || "\n" || device_adnl_hex || "\n" || canonical_nft_item_addr || "\n" || canonical_wallet_addr || "\n" || issued_at || "\n" || expires_at)
+     ```
+   - Verified with `Ed25519_Verify(wallet_pubkey, digest, signature)`.
 
 ---
 
@@ -220,11 +245,20 @@ When `MeshACL.get_mesh_info()` returns `mode == 2` (`MODE_NFT_GATED`) or `acl.nf
   | version |   meshID   |   ephPub   |   staticPub   |   nonce    |
   |  1 byte |  32 bytes  |  32 bytes  |   32 bytes    |  32 bytes  |
   +---------+------------+------------+---------------+------------+
-  version   = 0x01
+  version   = 0x01 (v1 classical) or 0x02 (v2 hybrid ML-KEM-768 PQC);
+              OR'd with 0x80 (handshakeFlagDeviceCert) when a length-prefixed DeviceCert follows
   ephPub    = X25519 ephemeral public key
   staticPub = Ed25519 static node public key
   nonce     = 32-byte CSPRNG random nonce
   ```
+- **Optional `DeviceCert` Extension (when `version & 0x80 != 0`)**:
+  ```text
+  +----------------+--------------------------------------+
+  | certLen (u16)  |  UTF-8 DeviceCert JSON (<= 4096 B)   |
+  |    2 bytes     |            certLen bytes             |
+  +----------------+--------------------------------------+
+  ```
+  Appended immediately after `ClientHello` (and after the ML-KEM-768 encapsulation key in v2 PQC), and optionally after `ServerHello` (when the responder holds a `DeviceCert` and the initiator set `0x80`). The full extended `initBytes` / `respBytes` buffers are hashed into `respTranscriptDigest`, `initTranscriptDigest`, and HKDF session key derivation so a MITM cannot strip or substitute certificates. Peers without a `DeviceCert` omit the `0x80` bit and remain wire-compatible with older nodes.
 - **Reject Frame (`handshakeReject = 0x00`)**:
   ```text
   +------+------------+------------------+

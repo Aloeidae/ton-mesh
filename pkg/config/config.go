@@ -83,6 +83,7 @@ type Config struct {
 	MeshSalt            string                 `yaml:"mesh_salt,omitempty" json:"mesh_salt,omitempty"`
 	NodeName            string                 `yaml:"node_name" json:"node_name"`
 	KeyFile             string                 `yaml:"key_file" json:"key_file"`
+	DeviceCertFile      string                 `yaml:"device_cert_file,omitempty" json:"device_cert_file,omitempty"`
 	Transport           string                 `yaml:"transport,omitempty" json:"transport,omitempty"`
 	ListenAddr          string                 `yaml:"listen_addr" json:"listen_addr"`
 	AdvertiseEndpoints  []string               `yaml:"advertise_endpoints,omitempty" json:"advertise_endpoints,omitempty"`

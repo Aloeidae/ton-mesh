@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Aloeidae/ton-mesh/pkg/acl"
+	"github.com/Aloeidae/ton-mesh/pkg/auth"
 	"github.com/Aloeidae/ton-mesh/pkg/config"
 	"github.com/Aloeidae/ton-mesh/pkg/discovery"
 	"github.com/Aloeidae/ton-mesh/pkg/dns"
@@ -36,6 +37,7 @@ type Option func(*daemonOptions)
 
 type daemonOptions struct {
 	identity           *identity.Identity
+	deviceCert         *auth.DeviceCert
 	aclProvider        types.ACLProvider
 	discovery          types.DiscoveryProvider
 	resolver           *dns.MeshResolver
@@ -50,6 +52,12 @@ type daemonOptions struct {
 func WithIdentity(id *identity.Identity) Option {
 	return func(o *daemonOptions) {
 		o.identity = id
+	}
+}
+
+func WithDeviceCert(cert *auth.DeviceCert) Option {
+	return func(o *daemonOptions) {
+		o.deviceCert = cert
 	}
 }
 
@@ -160,6 +168,7 @@ type Daemon struct {
 	cfg          *config.Config
 	meshID       [32]byte
 	id           *identity.Identity
+	deviceCert   *auth.DeviceCert
 	resolver     *dns.MeshResolver
 	logger       *log.Logger
 	tunDev       tun.Device
@@ -259,6 +268,14 @@ func New(cfg *config.Config, opts ...Option) (*Daemon, error) {
 		}
 	}
 
+	deviceCert := opt.deviceCert
+	if deviceCert == nil && strings.TrimSpace(cfgCopy.DeviceCertFile) != "" {
+		deviceCert, err = auth.LoadDeviceCert(cfgCopy.DeviceCertFile)
+		if err != nil {
+			return nil, fmt.Errorf("daemon: load device_cert_file: %w", err)
+		}
+	}
+
 	logger := opt.logger
 	if logger == nil {
 		logger = log.New(io.Discard, "", 0)
@@ -349,6 +366,7 @@ func New(cfg *config.Config, opts ...Option) (*Daemon, error) {
 		cfg:                &cfgCopy,
 		meshID:             meshID,
 		id:                 id,
+		deviceCert:         deviceCert,
 		resolver:           resolver,
 		logger:             logger,
 		tunDev:             opt.tunDevice,
@@ -419,6 +437,7 @@ func (d *Daemon) initTransportAndRouter() error {
 		Transport:          d.cfg.Transport,
 		ListenAddr:         d.cfg.ListenAddr,
 		ACL:                d.aclProvider,
+		DeviceCert:         d.deviceCert,
 		Discovery:          d.discovery,
 		RelayAddrs:         d.cfg.Relays,
 		RelayPool:          d.relayPool,

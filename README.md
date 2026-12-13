@@ -6,14 +6,10 @@ Peer-to-peer encrypted overlay network and zero-trust tunnel built on TON.
 
 Node identity, discovery, naming, and access control run on TON (ADNL, Kademlia DHT, `.ton` DNS, and a Tolk smart contract) instead of a central coordination server.
 
-[Overview](#overview) | [Quick Start](#quick-start) | [Deployment (Docker & systemd)](#deployment-docker--systemd) | [Point-to-Point Tunnels](#point-to-point-tunnels-expose--connect) | [Blinded MeshACL Privacy](#privacy-preserving-blinded-meshacl) | [Configuration](#configuration) | [MeshACL Contract](#meshacl-contract) | [Architecture](docs/ARCHITECTURE.md) | [Protocol](docs/PROTOCOL.md)
+[Overview](#overview) | [Quick Start](#quick-start) | [Zero-Config NFT Onboarding (`login`)](#zero-config-nft-gated-onboarding-ton-mesh-login) | [Deployment (Docker & systemd)](#deployment-docker--systemd) | [Point-to-Point Tunnels](#point-to-point-tunnels-expose--connect) | [Blinded MeshACL Privacy](#privacy-preserving-blinded-meshacl) | [Configuration](#configuration) | [MeshACL Contract](#meshacl-contract) | [Architecture](docs/ARCHITECTURE.md) | [Protocol](docs/PROTOCOL.md)
 
 <p align="center">
-  <a href="https://github.com/Aloeidae/ton-mesh/raw/main/assets/ton-mesh-explainer.mp4">
-    <img src="assets/ton-mesh-explainer.gif" alt="ton-mesh explainer animation" width="800" />
-  </a>
-  <br />
-  <sub>Click the animation to watch or download the <a href="https://github.com/Aloeidae/ton-mesh/raw/main/assets/ton-mesh-explainer.mp4">full 1080p MP4 with audio</a>.</sub>
+  <img src="assets/ton-mesh-explainer.gif" alt="ton-mesh explainer animation" width="800" />
 </p>
 
 ---
@@ -23,7 +19,7 @@ Node identity, discovery, naming, and access control run on TON (ADNL, Kademlia 
 Traditional mesh VPNs rely on a central coordinator (SaaS or self-hosted) to distribute keys, assign IPs, and enforce ACLs. `ton-mesh` moves that control plane onto TON:
 
 - **Identity**: Standard Ed25519 keypair mapped to a 256-bit TON ADNL ID and a deterministic `10.69.0.0/16` overlay IP.
-- **Access Control**: On-chain `MeshACL` smart contract (Tolk 1.5) verified directly via TON liteservers, supporting whitelists, instant revocation, role bitmasks, expiration timestamps, live TEP-62 NFT ownership verification (`MODE_NFT_GATED`), optional blinded peer IDs, and static local policies.
+- **Access Control**: On-chain `MeshACL` smart contract (Tolk 1.5) verified directly via TON liteservers, supporting whitelists, instant revocation, role bitmasks, expiration timestamps, trustless zero-config Wallet -> Device -> NFT authorization (`ton-mesh login`, `DeviceCert`, live `get_public_key` + TEP-62 `get_nft_data` checks in `MODE_NFT_GATED`), optional blinded peer IDs, and static local policies.
 - **Discovery**: Self-signed peer endpoint records published to TON DHT, with an HTTP/UDP bootstrap directory option for private or LAN meshes.
 - **Transport**: Mutual-authenticated X25519 + Ed25519 handshake (with optional hybrid ML-KEM-768 post-quantum mode via `--pqc`), ChaCha20-Poly1305 AEAD framing with monotonic nonces, and `yamux` stream multiplexing over TCP or QUIC (`--transport quic`).
 - **2-Command Tunnels**: Expose any local TCP service with `ton-mesh expose` and dial it with `ton-mesh connect`, reusing the full TCP/QUIC transport and ACL stack without writing a mesh config.
@@ -101,6 +97,58 @@ Useful for peers behind symmetric NATs or isolated LAN/CI networks:
 # Measure encrypted tunnel RTT by name, Mesh IP, or ADNL ID
 ./bin/ton-mesh ping db-1.myteam.ton
 ```
+
+---
+
+## Zero-Config NFT-Gated Onboarding (`ton-mesh login`)
+
+In `MODE_NFT_GATED`, servers only need the `MeshACL` contract address (`--acl-contract EQ...`) with zero pre-configured peer YAML. Clients prove NFT ownership during the handshake using a wallet-signed `DeviceCert` (`device-cert.json`).
+
+### 1. Authorize a device with your TON wallet
+
+Run `ton-mesh login` on your laptop or workstation to open a local TonConnect v2 UI (compatible with Tonkeeper, MyTonWallet, Telegram Wallet, and W5) and sign an off-chain `ton_proof_v2` binding your device ADNL key to your TEP-62 NFT (no gas fee):
+
+```bash
+./bin/ton-mesh login \
+  --key ./client.key \
+  --acl-contract EQ... \
+  --nft EQ... \
+  --ttl 720h
+```
+
+This verifies the signature locally and writes `device-cert.json` next to `--key` (override with `--out`). For headless servers or CI pipelines, sign a `direct_ed25519` certificate with `cert-sign`:
+
+```bash
+./bin/ton-mesh cert-sign \
+  --key ./client.key \
+  --acl-contract EQ... \
+  --nft EQ... \
+  --wallet EQ... \
+  --wallet-seed-hex <64-hex-seed> \
+  --out ./device-cert.json
+```
+
+### 2. Connect without server-side peer YAML
+
+Pass `--cert ./device-cert.json` to `ton-mesh connect` (or set `device_cert_file: ./device-cert.json` in `ton-mesh.yaml`):
+
+```bash
+./bin/ton-mesh connect \
+  --remote 203.0.113.10:19443 \
+  --peer <server-adnl-hex> \
+  --listen 127.0.0.1:18080 \
+  --key ./client.key \
+  --cert ./device-cert.json \
+  --pqc
+```
+
+During the handshake, the server verifies:
+1. `MeshACL` revocation status (revoked devices are always denied).
+2. `DeviceCert` Ed25519 signature (`ton_proof_v2` or `direct_ed25519`), expiry, mesh contract binding, and device ADNL ID binding.
+3. On-chain `get_public_key` on the wallet contract (proves the signing key controls `wallet_address`).
+4. On-chain TEP-62 `get_nft_data` on `nft_item_address` (proves `wallet_address` currently owns an initialized NFT from the mesh's collection).
+
+Verified decisions are cached for `cache_ttl_seconds` (default 30s). If the NFT is transferred away or the device is revoked in `MeshACL`, active sessions are dropped automatically on re-check.
 
 ---
 
@@ -192,6 +240,7 @@ allowed_peers:
   --listen 127.0.0.1:18080 \
   --transport quic \
   --key client.key \
+  --cert device-cert.json \
   --pqc
 ```
 
@@ -228,6 +277,7 @@ Example `ton-mesh.yaml`:
 mesh_name: myteam.ton
 node_name: gpu-1.myteam.ton
 key_file: ./ton-mesh.key
+device_cert_file: "" # optional DeviceCert JSON from `ton-mesh login` / `cert-sign`
 
 transport: tcp # tcp | quic
 listen_addr: 0.0.0.0:19443
@@ -322,12 +372,13 @@ Modes:
 
 ```text
 ton-mesh/
-├── cmd/ton-mesh/       # CLI (keygen, init, up, expose, connect, acl-hash, status, peers, ping, relay, bootstrap)
+├── cmd/ton-mesh/       # CLI (keygen, init, up, expose, connect, login, cert-sign, acl-hash, status, peers, ping, relay, bootstrap)
 ├── contracts/          # Tolk MeshACL contract, TS wrappers, deploy script, sandbox tests
 ├── deploy/systemd/     # Hardened systemd service units for node daemon and relay
 ├── docs/               # Architecture overview and wire/ABI specification
 ├── pkg/
-│   ├── acl/            # TONContractACL (raw, blinded, TEP-62 NFT), StaticACL, CompositeACL
+│   ├── acl/            # TONContractACL (raw, blinded, TEP-62 NFT, DeviceCert + get_public_key), StaticACL, CompositeACL
+│   ├── auth/           # DeviceCert (ton_proof_v2 + direct_ed25519) and local TonConnect login server
 │   ├── config/         # YAML schema, defaults, validation
 │   ├── daemon/         # Node orchestrator, local HTTP control API, /metrics
 │   ├── discovery/      # TON DHT, HTTP/UDP bootstrap, in-memory discovery
@@ -341,7 +392,8 @@ ton-mesh/
 │   └── types/          # Shared types and provider interfaces
 ├── tests/integration/  # Multi-node direct, ACL revocation, and NAT-relayed E2E tests
 ├── Dockerfile          # Multi-stage Go 1.24 -> Alpine non-root container image
-└── docker-compose.yml  # Ready-to-run relay + bootstrap stack (and node template)
+├── docker-compose.yml  # Ready-to-run relay + bootstrap stack (and node template)
+└── tonconnect-manifest.json # Public TonConnect v2 manifest for `ton-mesh login`
 ```
 
 ---
@@ -383,6 +435,7 @@ cd contracts && npm test
 
 ### v0.3 (Current)
 - [x] Live on-chain TEP-62 `get_nft_data` ownership verification for `MODE_NFT_GATED` meshes
+- [x] Zero-config Wallet -> Device -> NFT delegation (`ton-mesh login`, `ton-mesh cert-sign`, `DeviceCert`, transcript-bound handshake extension, and on-chain `get_public_key` + `get_nft_data` verification)
 - [x] End-to-end QUIC transport wired into daemon, `expose`, and `connect` (`--transport quic`, `transport: quic`)
 - [x] OS-native macOS `utun` and Windows WinTun L3 adapters (pure Go, zero CGo)
 - [x] Automated cross-platform release workflow (`linux`, `darwin`, `windows` binaries + SHA-256 checksums)

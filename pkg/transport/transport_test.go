@@ -14,8 +14,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Aloeidae/ton-mesh/pkg/auth"
 	"github.com/Aloeidae/ton-mesh/pkg/relay"
 	"github.com/Aloeidae/ton-mesh/pkg/types"
+	"github.com/xssnick/tonutils-go/address"
 )
 
 type memACL struct {
@@ -561,5 +563,284 @@ func TestRelayFallbackBehindSimulatedNAT(t *testing.T) {
 	}
 	if relaySrv.Stats().TotalSessions < 1 {
 		t.Fatalf("expected relay server to have bridged >= 1 session, got %+v", relaySrv.Stats())
+	}
+}
+
+type mockCertACL struct {
+	mu         sync.RWMutex
+	allowed    map[types.ADNLID]bool
+	meshAddr   string
+	requireCrt bool
+	revoked    map[types.ADNLID]bool
+}
+
+func (a *mockCertACL) IsAuthorized(_ context.Context, id types.ADNLID) (*types.ACLDecision, error) {
+	return a.AuthorizeWithCert(context.Background(), id, nil)
+}
+
+func (a *mockCertACL) AuthorizeWithCert(_ context.Context, id types.ADNLID, cert *auth.DeviceCert) (*types.ACLDecision, error) {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if a.revoked[id] {
+		return &types.ACLDecision{Allowed: false, Reason: "revoked", CheckedAt: time.Now()}, nil
+	}
+	if a.allowed[id] {
+		return &types.ACLDecision{Allowed: true, Peer: &types.PeerInfo{ADNLID: id, Roles: types.RoleMember}, CheckedAt: time.Now()}, nil
+	}
+	if cert == nil {
+		return &types.ACLDecision{Allowed: false, NeedsCert: a.requireCrt, Reason: "missing cert", CheckedAt: time.Now()}, nil
+	}
+	if err := cert.VerifyCrypto(time.Now().UTC(), a.meshAddr, id); err != nil {
+		return &types.ACLDecision{Allowed: false, Reason: err.Error(), CheckedAt: time.Now()}, nil
+	}
+	return &types.ACLDecision{Allowed: true, Peer: &types.PeerInfo{ADNLID: id, Roles: types.RoleMember}, CheckedAt: time.Now()}, nil
+}
+
+func (a *mockCertACL) ListPeers(_ context.Context) ([]*types.PeerInfo, error) { return nil, nil }
+func (a *mockCertACL) Sync(_ context.Context) error                           { return nil }
+
+func makeTestAddr(b byte) string {
+	raw := make([]byte, 32)
+	for i := range raw {
+		raw[i] = b
+	}
+	return address.NewAddress(0, 0, raw).Bounce(true).Testnet(false).String()
+}
+
+func TestHandshakeDeviceCertV1AndPQCAndBackwardsCompat(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	meshID := sha256.Sum256([]byte("cert-handshake-mesh"))
+	meshContract := makeTestAddr(0x10)
+	walletAddr := makeTestAddr(0x20)
+	nftAddr := makeTestAddr(0x30)
+
+	_, walletPriv, _ := ed25519.GenerateKey(rand.Reader)
+	privA, idA := genIdentity(t)
+	privB, idB := genIdentity(t)
+
+	now := time.Now().UTC()
+	certA, err := auth.SignTonProofV2DeviceCert(walletPriv, walletAddr, meshContract, idA, nftAddr, "127.0.0.1:19448", now.Unix(), now.Add(time.Hour).Unix())
+	if err != nil {
+		t.Fatalf("SignTonProofV2DeviceCert A: %v", err)
+	}
+	certB, err := auth.SignDirectDeviceCert(walletPriv, walletAddr, meshContract, idB, nftAddr, now.Unix(), now.Add(time.Hour).Unix())
+	if err != nil {
+		t.Fatalf("SignDirectDeviceCert B: %v", err)
+	}
+
+	certACL := &mockCertACL{
+		allowed:    map[types.ADNLID]bool{},
+		meshAddr:   meshContract,
+		requireCrt: true,
+		revoked:    map[types.ADNLID]bool{},
+	}
+
+	for _, pqc := range []bool{false, true} {
+		c1, c2 := net.Pipe()
+		srvResCh := make(chan *HandshakeResult, 1)
+		srvErrCh := make(chan error, 1)
+		go func() {
+			var (
+				res *HandshakeResult
+				err error
+			)
+			if pqc {
+				res, err = ServerHandshakePQCWithCert(ctx, c2, privB, meshID, certACL, certB, 5*time.Second)
+			} else {
+				res, err = ServerHandshakeWithCert(ctx, c2, privB, meshID, certACL, certB, 5*time.Second)
+			}
+			srvResCh <- res
+			srvErrCh <- err
+		}()
+
+		var (
+			cliRes *HandshakeResult
+			cliErr error
+		)
+		if pqc {
+			cliRes, cliErr = ClientHandshakePQCWithCert(ctx, c1, privA, meshID, certACL, idB, certA, 5*time.Second)
+		} else {
+			cliRes, cliErr = ClientHandshakeWithCert(ctx, c1, privA, meshID, certACL, idB, certA, 5*time.Second)
+		}
+		srvRes := <-srvResCh
+		srvErr := <-srvErrCh
+		if cliErr != nil || srvErr != nil {
+			t.Fatalf("pqc=%v handshake with certs failed: cliErr=%v srvErr=%v", pqc, cliErr, srvErr)
+		}
+		if srvRes.RemoteCert == nil || srvRes.RemoteCert.DeviceADNLID != idA.Hex() {
+			t.Fatalf("pqc=%v server missing client RemoteCert: %+v", pqc, srvRes.RemoteCert)
+		}
+		if cliRes.RemoteCert == nil || cliRes.RemoteCert.DeviceADNLID != idB.Hex() {
+			t.Fatalf("pqc=%v client missing server RemoteCert: %+v", pqc, cliRes.RemoteCert)
+		}
+		_ = cliRes.Conn.Close()
+		_ = srvRes.Conn.Close()
+	}
+
+	// Backwards compatibility: legacy client (no cert) connects to server with cert configured.
+	legacyACL := newMemACL()
+	legacyACL.Allow(&types.PeerInfo{ADNLID: idA, Roles: types.RoleMember})
+	legacyACL.Allow(&types.PeerInfo{ADNLID: idB, Roles: types.RoleMember})
+
+	c1, c2 := net.Pipe()
+	srvErrCh := make(chan error, 1)
+	go func() {
+		res, err := ServerHandshakeWithCert(ctx, c2, privB, meshID, legacyACL, certB, 5*time.Second)
+		if res != nil {
+			_ = res.Conn.Close()
+		}
+		srvErrCh <- err
+	}()
+	cliRes, cliErr := ClientHandshake(ctx, c1, privA, meshID, legacyACL, idB, 5*time.Second)
+	if cliRes != nil {
+		_ = cliRes.Conn.Close()
+	}
+	if cliErr != nil || <-srvErrCh != nil {
+		t.Fatalf("legacy client -> cert-capable server failed: cliErr=%v", cliErr)
+	}
+}
+
+func TestHandshakeMITMDeviceCertTamperRejected(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	meshID := sha256.Sum256([]byte("mitm-cert-mesh"))
+	meshContract := makeTestAddr(0x11)
+	walletAddr := makeTestAddr(0x21)
+	nftAddr := makeTestAddr(0x31)
+
+	_, walletPriv, _ := ed25519.GenerateKey(rand.Reader)
+	privA, idA := genIdentity(t)
+	privB, idB := genIdentity(t)
+	now := time.Now().UTC()
+
+	certA, _ := auth.SignDirectDeviceCert(walletPriv, walletAddr, meshContract, idA, nftAddr, now.Unix(), now.Add(time.Hour).Unix())
+	openACL := newMemACL()
+	openACL.Allow(&types.PeerInfo{ADNLID: idA, Roles: types.RoleMember})
+	openACL.Allow(&types.PeerInfo{ADNLID: idB, Roles: types.RoleMember})
+
+	cliWire, mitmCli := net.Pipe()
+	mitmSrv, srvWire := net.Pipe()
+	defer cliWire.Close()
+	defer mitmCli.Close()
+	defer mitmSrv.Close()
+	defer srvWire.Close()
+
+	// MITM strips the cert flag and cert payload from ClientHello before forwarding.
+	go func() {
+		buf := make([]byte, 4096)
+		n, err := mitmCli.Read(buf)
+		if err != nil || n < helloSize {
+			return
+		}
+		buf[0] = handshakeVersion
+		_, _ = mitmSrv.Write(buf[:helloSize])
+		_, _ = io.Copy(mitmSrv, mitmCli)
+	}()
+	go func() {
+		_, _ = io.Copy(mitmCli, mitmSrv)
+	}()
+
+	srvErrCh := make(chan error, 1)
+	go func() {
+		_, err := ServerHandshakeWithCert(ctx, srvWire, privB, meshID, openACL, nil, 3*time.Second)
+		srvErrCh <- err
+	}()
+
+	_, cliErr := ClientHandshakeWithCert(ctx, cliWire, privA, meshID, openACL, idB, certA, 3*time.Second)
+	srvErr := <-srvErrCh
+	if !errors.Is(cliErr, ErrInvalidHandshakeSig) {
+		t.Fatalf("expected client ErrInvalidHandshakeSig when MITM strips cert, got cliErr=%v srvErr=%v", cliErr, srvErr)
+	}
+}
+
+func TestNodeMutualDeviceCertAndEnforceACL(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	meshID := sha256.Sum256([]byte("mutual-cert-node-mesh"))
+	meshContract := makeTestAddr(0x15)
+	walletAddr := makeTestAddr(0x25)
+	nftAddr := makeTestAddr(0x35)
+
+	_, walletPriv, _ := ed25519.GenerateKey(rand.Reader)
+	privA, idA := genIdentity(t)
+	privB, idB := genIdentity(t)
+	now := time.Now().UTC()
+
+	certA, _ := auth.SignDirectDeviceCert(walletPriv, walletAddr, meshContract, idA, nftAddr, now.Unix(), now.Add(time.Hour).Unix())
+	certB, _ := auth.SignDirectDeviceCert(walletPriv, walletAddr, meshContract, idB, nftAddr, now.Unix(), now.Add(time.Hour).Unix())
+
+	certACL := &mockCertACL{
+		allowed:    map[types.ADNLID]bool{},
+		meshAddr:   meshContract,
+		requireCrt: true,
+		revoked:    map[types.ADNLID]bool{},
+	}
+	disc := newMemDiscovery()
+
+	nodeB, err := NewNode(NodeConfig{
+		PrivateKey: privB,
+		MeshID:     meshID,
+		ListenAddr: "127.0.0.1:0",
+		ACL:        certACL,
+		DeviceCert: certB,
+		Discovery:  disc,
+	})
+	if err != nil {
+		t.Fatalf("NewNode B: %v", err)
+	}
+	if err := nodeB.Start(ctx); err != nil {
+		t.Fatalf("Start B: %v", err)
+	}
+	defer nodeB.Close()
+
+	_ = disc.Announce(ctx, &types.EndpointAnnouncement{
+		Version:   1,
+		MeshID:    meshID,
+		ADNLID:    idB,
+		Endpoints: []string{nodeB.ListenAddr()},
+	})
+
+	nodeA, err := NewNode(NodeConfig{
+		PrivateKey: privA,
+		MeshID:     meshID,
+		ListenAddr: "127.0.0.1:0",
+		ACL:        certACL,
+		DeviceCert: certA,
+		Discovery:  disc,
+	})
+	if err != nil {
+		t.Fatalf("NewNode A: %v", err)
+	}
+	if err := nodeA.Start(ctx); err != nil {
+		t.Fatalf("Start A: %v", err)
+	}
+	defer nodeA.Close()
+
+	if _, err := nodeA.Ping(ctx, idB); err != nil {
+		t.Fatalf("mutual DeviceCert Ping A->B failed: %v", err)
+	}
+
+	// EnforceACL keeps valid cert-authenticated sessions alive.
+	if err := nodeB.EnforceACL(ctx); err != nil {
+		t.Fatalf("EnforceACL while valid: %v", err)
+	}
+	if len(nodeB.ConnectedPeers()) != 1 {
+		t.Fatalf("expected 1 connected peer on B while cert valid, got %d", len(nodeB.ConnectedPeers()))
+	}
+
+	// Revoking A drops the active cert-authenticated session on EnforceACL.
+	certACL.mu.Lock()
+	certACL.revoked[idA] = true
+	certACL.mu.Unlock()
+
+	if err := nodeB.EnforceACL(ctx); err != nil {
+		t.Fatalf("EnforceACL after revoke: %v", err)
+	}
+	if len(nodeB.ConnectedPeers()) != 0 {
+		t.Fatalf("expected 0 connected peers on B after revoke, got %d", len(nodeB.ConnectedPeers()))
 	}
 }

@@ -14,7 +14,9 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
@@ -22,6 +24,7 @@ import (
 	"time"
 
 	"github.com/Aloeidae/ton-mesh/pkg/acl"
+	"github.com/Aloeidae/ton-mesh/pkg/auth"
 	"github.com/Aloeidae/ton-mesh/pkg/config"
 	"github.com/Aloeidae/ton-mesh/pkg/daemon"
 	"github.com/Aloeidae/ton-mesh/pkg/discovery"
@@ -70,6 +73,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		err = cmdExpose(subArgs, stdout, stderr)
 	case "connect":
 		err = cmdConnect(subArgs, stdout, stderr)
+	case "login":
+		err = cmdLogin(subArgs, stdout, stderr)
+	case "cert-sign":
+		err = cmdCertSign(subArgs, stdout, stderr)
 	case "acl-hash":
 		err = cmdACLHash(subArgs, stdout, stderr)
 	case "status":
@@ -116,6 +123,8 @@ Commands:
   up          Start the ton-mesh node daemon
   expose      Expose a local TCP service behind an encrypted TON ACL tunnel
   connect     Connect a local port to a remote ton-mesh expose tunnel
+  login       Authorize this device via TonConnect wallet signature (device-cert.json)
+  cert-sign   Sign a DeviceCert headlessly with a wallet Ed25519 key (CI/testing)
   acl-hash    Compute a blinded 256-bit MeshACL lookup key from an ADNL ID + salt
   status      Query the running daemon status via local control API
   peers       List connected and discovered mesh peers
@@ -299,6 +308,7 @@ func runExpose(ctx context.Context, args []string, stdout, stderr io.Writer, onR
 	listenAddr := fs.String("listen", tunnel.DefaultExposeListen, "Listen address for encrypted tunnel (TCP or UDP for QUIC)")
 	transportProto := fs.String("transport", transport.TransportTCP, "Tunnel transport protocol (tcp or quic)")
 	keyFile := fs.String("key", config.DefaultKeyFile, "Path to node Ed25519 keyfile (created if missing)")
+	certFile := fs.String("cert", "", "Optional path to DeviceCert JSON for mutual NFT-gated authentication")
 	aclFile := fs.String("acl", "", "Path to static ACL YAML file (also supplies optional peer nft_item/nft_owner mappings)")
 	aclContract := fs.String("acl-contract", "", "TON MeshACL smart contract address (verified via TON liteservers)")
 	aclBlindSalt := fs.String("acl-blind-salt", "", "Optional secret salt for blinded MeshACL lookups")
@@ -325,6 +335,14 @@ func runExpose(ctx context.Context, args []string, stdout, stderr io.Writer, onR
 	id, err := identity.LoadOrGenerate(*keyFile)
 	if err != nil {
 		return fmt.Errorf("load key %q: %w", *keyFile, err)
+	}
+
+	var devCert *auth.DeviceCert
+	if path := strings.TrimSpace(*certFile); path != "" {
+		devCert, err = auth.LoadDeviceCert(path)
+		if err != nil {
+			return fmt.Errorf("load cert %q: %w", path, err)
+		}
 	}
 
 	var (
@@ -399,6 +417,7 @@ func runExpose(ctx context.Context, args []string, stdout, stderr io.Writer, onR
 	logger := log.New(stderr, "[ton-mesh expose] ", log.LstdFlags)
 	exposer, err := tunnel.NewExposer(tunnel.ExposeConfig{
 		Identity:   id,
+		DeviceCert: devCert,
 		TargetAddr: *targetAddr,
 		ListenAddr: *listenAddr,
 		Transport:  proto,
@@ -467,6 +486,7 @@ func runConnect(ctx context.Context, args []string, stdout, stderr io.Writer, on
 	listenAddr := fs.String("listen", tunnel.DefaultConnectListen, "Local TCP listen address")
 	transportProto := fs.String("transport", transport.TransportTCP, "Tunnel transport protocol (tcp or quic)")
 	keyFile := fs.String("key", defaultClientKeyFile, "Path to client Ed25519 keyfile (created if missing)")
+	certFile := fs.String("cert", "", "Optional path to DeviceCert JSON for zero-config NFT-gated authentication")
 	meshName := fs.String("mesh", "", "Optional mesh name (must match expose --mesh if set)")
 	enablePQC := fs.Bool("pqc", false, "Require hybrid post-quantum handshake (X25519 + ML-KEM-768 + Ed25519)")
 	if err := fs.Parse(args); err != nil {
@@ -474,7 +494,7 @@ func runConnect(ctx context.Context, args []string, stdout, stderr io.Writer, on
 	}
 
 	if strings.TrimSpace(*remoteAddr) == "" || strings.TrimSpace(*peer) == "" {
-		return errors.New("usage: ton-mesh connect --remote <host:port> --peer <adnl-hex-or-pubkey> --listen 127.0.0.1:18080 --key client.key [--transport tcp|quic] [--pqc]")
+		return errors.New("usage: ton-mesh connect --remote <host:port> --peer <adnl-hex-or-pubkey> --listen 127.0.0.1:18080 --key client.key [--cert device-cert.json] [--transport tcp|quic] [--pqc]")
 	}
 
 	proto, err := transport.NormalizeTransport(*transportProto)
@@ -487,9 +507,21 @@ func runConnect(ctx context.Context, args []string, stdout, stderr io.Writer, on
 		return fmt.Errorf("load key %q: %w", *keyFile, err)
 	}
 
+	var devCert *auth.DeviceCert
+	if path := strings.TrimSpace(*certFile); path != "" {
+		devCert, err = auth.LoadDeviceCert(path)
+		if err != nil {
+			return fmt.Errorf("load cert %q: %w", path, err)
+		}
+		if err := devCert.VerifyCrypto(time.Now().UTC(), "", id.ADNLID); err != nil {
+			return fmt.Errorf("device cert %q invalid for key %s: %w", path, id.ADNLID.ShortHex(), err)
+		}
+	}
+
 	logger := log.New(stderr, "[ton-mesh connect] ", log.LstdFlags)
 	conn, err := tunnel.NewConnector(tunnel.ConnectConfig{
 		Identity:   id,
+		DeviceCert: devCert,
 		RemoteAddr: *remoteAddr,
 		Peer:       *peer,
 		ListenAddr: *listenAddr,
@@ -522,12 +554,220 @@ func runConnect(ctx context.Context, args []string, stdout, stderr io.Writer, on
 	fmt.Fprintf(stdout, "  Transport: %s\n", proto)
 	fmt.Fprintf(stdout, "  Peer:      %s\n", *peer)
 	fmt.Fprintf(stdout, "  Client ID: %s\n", id.ADNLID.Hex())
+	if devCert != nil {
+		fmt.Fprintf(stdout, "  Cert:      %s (wallet %s)\n", *certFile, devCert.WalletAddress)
+	}
 	fmt.Fprintf(stdout, "  Handshake: %s\n", handshakeLabel)
 	fmt.Fprintf(stdout, "\nPress Ctrl+C to stop.\n")
 
 	<-ctx.Done()
 	fmt.Fprintf(stdout, "\nShutting down ton-mesh connect...\n")
 	return conn.Close()
+}
+
+func cmdLogin(args []string, stdout, stderr io.Writer) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return runLogin(ctx, args, stdout, stderr, nil)
+}
+
+func runLogin(ctx context.Context, args []string, stdout, stderr io.Writer, onReady func(url string)) error {
+	fs := flag.NewFlagSet("login", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	keyFile := fs.String("key", config.DefaultKeyFile, "Path to device Ed25519 keyfile (created if missing)")
+	aclContract := fs.String("acl-contract", "", "TON MeshACL smart contract address")
+	nftItem := fs.String("nft", "", "TEP-62 NFT item address owned by your TON wallet")
+	outPath := fs.String("out", "", "Output path for device-cert.json (defaults next to --key)")
+	ttl := fs.Duration("ttl", auth.DefaultLoginTTL, "Device certificate validity duration")
+	listenAddr := fs.String("listen", auth.DefaultLoginListenAddr, "Local HTTP listen address for TonConnect login UI")
+	manifestURL := fs.String("manifest-url", auth.DefaultTonConnectManifestURL, "Public TonConnect manifest URL")
+	noOpen := fs.Bool("no-open", false, "Do not automatically open the browser")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	if strings.TrimSpace(*aclContract) == "" || strings.TrimSpace(*nftItem) == "" {
+		return errors.New("usage: ton-mesh login --key ton-mesh.key --acl-contract EQ... --nft EQ... [--out device-cert.json] [--ttl 720h] [--listen 127.0.0.1:19448] [--no-open]")
+	}
+
+	id, err := identity.LoadOrGenerate(*keyFile)
+	if err != nil {
+		return fmt.Errorf("load key %q: %w", *keyFile, err)
+	}
+
+	certOut := strings.TrimSpace(*outPath)
+	if certOut == "" {
+		certOut = filepath.Join(filepath.Dir(*keyFile), "device-cert.json")
+	}
+
+	srv, err := auth.NewLoginServer(auth.LoginServerConfig{
+		ListenAddr:     *listenAddr,
+		MeshContract:   *aclContract,
+		DeviceADNLID:   id.ADNLID,
+		NFTItemAddress: *nftItem,
+		TTL:            *ttl,
+		OutPath:        certOut,
+		ManifestURL:    *manifestURL,
+	})
+	if err != nil {
+		return err
+	}
+	if err := srv.Start(ctx); err != nil {
+		return err
+	}
+	defer func() { _ = srv.Close() }()
+
+	loginURL := srv.URL()
+	if onReady != nil {
+		onReady(loginURL)
+	}
+
+	ch := srv.Challenge()
+	fmt.Fprintf(stdout, "ton-mesh wallet login ready\n")
+	fmt.Fprintf(stdout, "  Open URL:      %s\n", loginURL)
+	fmt.Fprintf(stdout, "  Device ADNL:   %s\n", ch.DeviceADNLID)
+	fmt.Fprintf(stdout, "  MeshACL:       %s\n", ch.MeshContract)
+	fmt.Fprintf(stdout, "  NFT Item:      %s\n", ch.NFTItemAddress)
+	fmt.Fprintf(stdout, "  Output File:   %s\n", certOut)
+	fmt.Fprintf(stdout, "  Expires (UTC): %s\n", time.Unix(ch.ExpiresAt, 0).UTC().Format(time.RFC3339))
+	fmt.Fprintf(stdout, "\nWaiting for TonConnect wallet signature (Ctrl+C to cancel)...\n")
+
+	if !*noOpen {
+		_ = openBrowser(loginURL)
+	}
+
+	cert, err := srv.Wait(ctx)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return errors.New("login cancelled")
+		}
+		return err
+	}
+
+	fmt.Fprintf(stdout, "\nDevice certificate saved:\n")
+	fmt.Fprintf(stdout, "  File:       %s\n", certOut)
+	fmt.Fprintf(stdout, "  Proof Type: %s\n", cert.ProofType)
+	fmt.Fprintf(stdout, "  Wallet:     %s\n", cert.WalletAddress)
+	fmt.Fprintf(stdout, "  Device ID:  %s\n", cert.DeviceADNLID)
+	fmt.Fprintf(stdout, "  Expires:    %s\n", time.Unix(cert.ExpiresAt, 0).UTC().Format(time.RFC3339))
+	return nil
+}
+
+func cmdCertSign(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("cert-sign", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	keyFile := fs.String("key", "", "Device Ed25519 keyfile to bind (alternative to --adnl)")
+	adnlHex := fs.String("adnl", "", "Device 64-hex ADNL ID to bind (alternative to --key)")
+	aclContract := fs.String("acl-contract", "", "TON MeshACL smart contract address")
+	nftItem := fs.String("nft", "", "TEP-62 NFT item address")
+	walletAddr := fs.String("wallet", "", "TON wallet address owning the NFT")
+	walletSeedHex := fs.String("wallet-seed-hex", "", "64-hex 32-byte Ed25519 wallet private seed")
+	walletKeyFile := fs.String("wallet-key-file", "", "Keyfile JSON containing the wallet Ed25519 seed (alternative to --wallet-seed-hex)")
+	proofType := fs.String("proof-type", auth.ProofTypeDirectEd25519, "Proof type: direct_ed25519 or ton_proof_v2")
+	domain := fs.String("domain", "localhost:19448", "Domain value (used only with --proof-type ton_proof_v2)")
+	ttl := fs.Duration("ttl", auth.DefaultLoginTTL, "Certificate validity duration")
+	outPath := fs.String("out", "./device-cert.json", "Output path for signed DeviceCert JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	var (
+		deviceID types.ADNLID
+		err      error
+		hasID    bool
+	)
+	switch {
+	case strings.TrimSpace(*adnlHex) != "":
+		deviceID, err = types.ParseADNLID(*adnlHex)
+		if err != nil {
+			return err
+		}
+		hasID = true
+	case strings.TrimSpace(*keyFile) != "":
+		id, err := identity.LoadFromFile(*keyFile)
+		if err != nil {
+			return fmt.Errorf("load device key %q: %w", *keyFile, err)
+		}
+		deviceID = id.ADNLID
+		hasID = true
+	}
+
+	if !hasID || strings.TrimSpace(*aclContract) == "" || strings.TrimSpace(*nftItem) == "" || strings.TrimSpace(*walletAddr) == "" {
+		return errors.New("usage: ton-mesh cert-sign (--key device.key | --adnl <hex>) --acl-contract EQ... --nft EQ... --wallet EQ... (--wallet-seed-hex <64hex> | --wallet-key-file wallet.key) [--out device-cert.json] [--ttl 720h]")
+	}
+	if *ttl <= 0 {
+		return errors.New("--ttl must be positive")
+	}
+
+	var walletPriv ed25519.PrivateKey
+	switch {
+	case strings.TrimSpace(*walletSeedHex) != "":
+		clean := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(*walletSeedHex)), "0x")
+		seed, decErr := hex.DecodeString(clean)
+		if decErr != nil {
+			return fmt.Errorf("invalid --wallet-seed-hex: %w", decErr)
+		}
+		defer clear(seed)
+		if len(seed) != ed25519.SeedSize {
+			return fmt.Errorf("invalid --wallet-seed-hex length: got %d bytes, want %d", len(seed), ed25519.SeedSize)
+		}
+		walletPriv = ed25519.NewKeyFromSeed(seed)
+	case strings.TrimSpace(*walletKeyFile) != "":
+		wid, loadErr := identity.LoadFromFile(*walletKeyFile)
+		if loadErr != nil {
+			return fmt.Errorf("load wallet key %q: %w", *walletKeyFile, loadErr)
+		}
+		walletPriv = make(ed25519.PrivateKey, len(wid.PrivateKey))
+		copy(walletPriv, wid.PrivateKey)
+		clear(wid.PrivateKey)
+	default:
+		return errors.New("either --wallet-seed-hex or --wallet-key-file is required")
+	}
+	defer clear(walletPriv)
+
+	now := time.Now().UTC()
+	issuedAt := now.Unix()
+	expiresAt := now.Add(*ttl).Unix()
+
+	var cert *auth.DeviceCert
+	switch strings.ToLower(strings.TrimSpace(*proofType)) {
+	case auth.ProofTypeDirectEd25519:
+		cert, err = auth.SignDirectDeviceCert(walletPriv, *walletAddr, *aclContract, deviceID, *nftItem, issuedAt, expiresAt)
+	case auth.ProofTypeTonProofV2:
+		cert, err = auth.SignTonProofV2DeviceCert(walletPriv, *walletAddr, *aclContract, deviceID, *nftItem, *domain, issuedAt, expiresAt)
+	default:
+		return fmt.Errorf("unsupported --proof-type %q (want direct_ed25519 or ton_proof_v2)", *proofType)
+	}
+	if err != nil {
+		return err
+	}
+
+	if err := auth.SaveDeviceCert(*outPath, cert); err != nil {
+		return err
+	}
+
+	fmt.Fprintf(stdout, "Signed DeviceCert:\n")
+	fmt.Fprintf(stdout, "  File:       %s\n", *outPath)
+	fmt.Fprintf(stdout, "  Proof Type: %s\n", cert.ProofType)
+	fmt.Fprintf(stdout, "  MeshACL:    %s\n", cert.MeshContract)
+	fmt.Fprintf(stdout, "  Device ID:  %s\n", cert.DeviceADNLID)
+	fmt.Fprintf(stdout, "  Wallet:     %s\n", cert.WalletAddress)
+	fmt.Fprintf(stdout, "  NFT Item:   %s\n", cert.NFTItemAddress)
+	fmt.Fprintf(stdout, "  Expires:    %s\n", time.Unix(cert.ExpiresAt, 0).UTC().Format(time.RFC3339))
+	return nil
+}
+
+func openBrowser(targetURL string) error {
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", targetURL)
+	case "darwin":
+		cmd = exec.Command("open", targetURL)
+	default:
+		cmd = exec.Command("xdg-open", targetURL)
+	}
+	return cmd.Start()
 }
 
 func cmdACLHash(args []string, stdout, stderr io.Writer) error {

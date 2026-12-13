@@ -3,6 +3,7 @@ package acl
 import (
 	"context"
 	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
 	"errors"
 	"math/big"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Aloeidae/ton-mesh/pkg/auth"
 	"github.com/Aloeidae/ton-mesh/pkg/identity"
 	"github.com/Aloeidae/ton-mesh/pkg/types"
 	"github.com/xssnick/tonutils-go/address"
@@ -36,31 +38,41 @@ type mockOnChainNFT struct {
 }
 
 type mockTONClient struct {
-	mu            sync.Mutex
-	peers         map[string]*mockOnChainPeer
-	nfts          map[string]*mockOnChainNFT
-	mcErr         error
-	getPeerErr    error
-	isAuthErr     error
-	getMeshErr    error
-	getNFTErr     error
-	getPeerCalls  int
-	isAuthCalls   int
-	getMeshCalls  int
-	getNFTCalls   int
-	mcCalls       int
-	malformed     bool
-	openMode      bool
-	meshMode      uint8
-	meshModeSet   bool
-	nftCollection *address.Address
+	mu             sync.Mutex
+	peers          map[string]*mockOnChainPeer
+	nfts           map[string]*mockOnChainNFT
+	wallets        map[string]ed25519.PublicKey
+	mcErr          error
+	getPeerErr     error
+	isAuthErr      error
+	getMeshErr     error
+	getNFTErr      error
+	getPubKeyErr   error
+	getPeerCalls   int
+	isAuthCalls    int
+	getMeshCalls   int
+	getNFTCalls    int
+	getPubKeyCalls int
+	mcCalls        int
+	malformed      bool
+	openMode       bool
+	meshMode       uint8
+	meshModeSet    bool
+	nftCollection  *address.Address
 }
 
 func newMockTONClient() *mockTONClient {
 	return &mockTONClient{
-		peers: make(map[string]*mockOnChainPeer),
-		nfts:  make(map[string]*mockOnChainNFT),
+		peers:   make(map[string]*mockOnChainPeer),
+		nfts:    make(map[string]*mockOnChainNFT),
+		wallets: make(map[string]ed25519.PublicKey),
 	}
+}
+
+func (m *mockTONClient) setWalletPubKey(walletAddr *address.Address, pub ed25519.PublicKey) {
+	m.mu.Lock()
+	m.wallets[walletAddr.StringRaw()] = append(ed25519.PublicKey(nil), pub...)
+	m.mu.Unlock()
 }
 
 func (m *mockTONClient) setPeer(id types.ADNLID, p *mockOnChainPeer) {
@@ -200,6 +212,17 @@ func (m *mockTONClient) RunGetMethod(ctx context.Context, blockInfo *ton.BlockID
 			addrSlice(nft.owner),
 			content,
 		}), nil
+
+	case GetterGetPublicKey:
+		m.getPubKeyCalls++
+		if m.getPubKeyErr != nil {
+			return nil, m.getPubKeyErr
+		}
+		pub, ok := m.wallets[addr.StringRaw()]
+		if !ok {
+			return nil, errors.New("wallet contract not deployed")
+		}
+		return ton.NewExecutionResult([]any{new(big.Int).SetBytes(pub)}), nil
 
 	default:
 		return nil, errors.New("unexpected getter method: " + method)
@@ -804,5 +827,193 @@ func TestTONContractACLNFTGatedMode(t *testing.T) {
 	decTransferred, err := nftACL.IsAuthorized(ctx, alice.ADNLID)
 	if err != nil || decTransferred.Allowed {
 		t.Fatalf("expected alice denied after NFT ownership transfer, got dec=%+v err=%v", decTransferred, err)
+	}
+}
+
+func TestTONContractACLZeroYAMLDeviceCert(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	contractAddr := makeTestTONAddr(0x05)
+	otherContractAddr := makeTestTONAddr(0x06)
+	collectionAddr := makeTestTONAddr(0x15)
+	bobWalletAddr := makeTestTONAddr(0x25)
+	charlieWalletAddr := makeTestTONAddr(0x26)
+	bobNFTItem := makeTestTONAddr(0x35)
+
+	bobWalletPub, bobWalletPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey bob wallet: %v", err)
+	}
+	_, attackerWalletPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey attacker wallet: %v", err)
+	}
+
+	bobLaptop, _ := identity.Generate()
+	bobServer, _ := identity.Generate()
+	eveLaptop, _ := identity.Generate()
+	revokedLaptop, _ := identity.Generate()
+
+	mock := newMockTONClient()
+	mock.meshMode = MeshModeNFTGated
+	mock.meshModeSet = true
+	mock.nftCollection = collectionAddr
+	mock.setWalletPubKey(bobWalletAddr, bobWalletPub)
+	mock.setNFT(bobNFTItem, &mockOnChainNFT{
+		initialized: true,
+		index:       7,
+		collection:  collectionAddr,
+		owner:       bobWalletAddr,
+	})
+	mock.setPeer(revokedLaptop.ADNLID, &mockOnChainPeer{revoked: true})
+
+	// Zero static PeerNFTs configured on server.
+	tonACL, err := NewTONContractACL(TONContractACLConfig{
+		ContractAddress: contractAddr,
+		Client:          mock,
+		CacheTTL:        30 * time.Second,
+		Clock:           clock,
+	})
+	if err != nil {
+		t.Fatalf("NewTONContractACL: %v", err)
+	}
+
+	// Direct VerifyWalletPublicKey checks.
+	if err := tonACL.VerifyWalletPublicKey(ctx, bobWalletAddr.String(), bobWalletPub); err != nil {
+		t.Fatalf("VerifyWalletPublicKey valid failed: %v", err)
+	}
+	wrongPub := attackerWalletPriv.Public().(ed25519.PublicKey)
+	if err := tonACL.VerifyWalletPublicKey(ctx, bobWalletAddr.String(), wrongPub); !errors.Is(err, ErrWalletPublicKeyMismatch) {
+		t.Fatalf("expected ErrWalletPublicKeyMismatch, got %v", err)
+	}
+
+	// Peer without DeviceCert is denied fail-closed with NeedsCert=true.
+	decNoCert, err := tonACL.AuthorizeWithCert(ctx, bobLaptop.ADNLID, nil)
+	if err != nil || decNoCert.Allowed || !decNoCert.NeedsCert {
+		t.Fatalf("expected nil cert denied with NeedsCert=true, got dec=%+v err=%v", decNoCert, err)
+	}
+
+	// Valid ton_proof_v2 DeviceCert is allowed with zero server peer YAML.
+	tonProofCert, err := auth.SignTonProofV2DeviceCert(
+		bobWalletPriv, bobWalletAddr.String(), contractAddr.String(),
+		bobLaptop.ADNLID, bobNFTItem.String(), "127.0.0.1:19448",
+		now.Unix(), now.Add(time.Hour).Unix(),
+	)
+	if err != nil {
+		t.Fatalf("SignTonProofV2DeviceCert: %v", err)
+	}
+	decTonProof, err := tonACL.AuthorizeWithCert(ctx, bobLaptop.ADNLID, tonProofCert)
+	if err != nil || !decTonProof.Allowed {
+		t.Fatalf("expected valid ton_proof_v2 DeviceCert allowed, got dec=%+v err=%v", decTonProof, err)
+	}
+
+	// Cached decision within CacheTTL avoids redundant RPCs.
+	pubCallsBefore := mock.getPubKeyCalls
+	nftCallsBefore := mock.getNFTCalls
+	now = now.Add(10 * time.Second)
+	decCached, err := tonACL.AuthorizeWithCert(ctx, bobLaptop.ADNLID, tonProofCert)
+	if err != nil || !decCached.Allowed {
+		t.Fatalf("expected cached cert allow, got dec=%+v err=%v", decCached, err)
+	}
+	if mock.getPubKeyCalls != pubCallsBefore || mock.getNFTCalls != nftCallsBefore {
+		t.Fatalf("expected cache hit with 0 extra RPCs, got pub=%d nft=%d", mock.getPubKeyCalls-pubCallsBefore, mock.getNFTCalls-nftCallsBefore)
+	}
+
+	// Valid direct_ed25519 DeviceCert is also allowed.
+	directCert, err := auth.SignDirectDeviceCert(
+		bobWalletPriv, bobWalletAddr.String(), contractAddr.String(),
+		bobServer.ADNLID, bobNFTItem.String(),
+		now.Unix(), now.Add(time.Hour).Unix(),
+	)
+	if err != nil {
+		t.Fatalf("SignDirectDeviceCert: %v", err)
+	}
+	decDirect, err := tonACL.AuthorizeWithCert(ctx, bobServer.ADNLID, directCert)
+	if err != nil || !decDirect.Allowed {
+		t.Fatalf("expected valid direct_ed25519 DeviceCert allowed, got dec=%+v err=%v", decDirect, err)
+	}
+
+	// CompositeACL delegates AuthorizeWithCert cleanly.
+	comp := NewCompositeACL(NewStaticACL(), tonACL)
+	decComp, err := comp.AuthorizeWithCert(ctx, bobServer.ADNLID, directCert)
+	if err != nil || !decComp.Allowed {
+		t.Fatalf("expected CompositeACL to allow valid DeviceCert, got dec=%+v err=%v", decComp, err)
+	}
+
+	// Replay attack: Eve presents Bob's valid DeviceCert from Eve's device key.
+	decReplay, err := tonACL.AuthorizeWithCert(ctx, eveLaptop.ADNLID, tonProofCert)
+	if err != nil || decReplay.Allowed {
+		t.Fatalf("expected stolen cert replay rejected, got dec=%+v err=%v", decReplay, err)
+	}
+
+	// Forged wallet key: attacker signs with random keypair claiming Bob's wallet address.
+	forgedCert, err := auth.SignDirectDeviceCert(
+		attackerWalletPriv, bobWalletAddr.String(), contractAddr.String(),
+		eveLaptop.ADNLID, bobNFTItem.String(),
+		now.Unix(), now.Add(time.Hour).Unix(),
+	)
+	if err != nil {
+		t.Fatalf("SignDirectDeviceCert forged: %v", err)
+	}
+	decForged, err := tonACL.AuthorizeWithCert(ctx, eveLaptop.ADNLID, forgedCert)
+	if err != nil || decForged.Allowed {
+		t.Fatalf("expected forged wallet key rejected via get_public_key mismatch, got dec=%+v err=%v", decForged, err)
+	}
+
+	// Wrong mesh contract cert is rejected.
+	wrongContractCert, err := auth.SignDirectDeviceCert(
+		bobWalletPriv, bobWalletAddr.String(), otherContractAddr.String(),
+		eveLaptop.ADNLID, bobNFTItem.String(),
+		now.Unix(), now.Add(time.Hour).Unix(),
+	)
+	if err != nil {
+		t.Fatalf("SignDirectDeviceCert wrong contract: %v", err)
+	}
+	decWrongMesh, err := tonACL.AuthorizeWithCert(ctx, eveLaptop.ADNLID, wrongContractCert)
+	if err != nil || decWrongMesh.Allowed {
+		t.Fatalf("expected wrong mesh contract cert rejected, got dec=%+v err=%v", decWrongMesh, err)
+	}
+
+	// Expired cert is rejected.
+	expiredCert, err := auth.SignDirectDeviceCert(
+		bobWalletPriv, bobWalletAddr.String(), contractAddr.String(),
+		eveLaptop.ADNLID, bobNFTItem.String(),
+		now.Add(-2*time.Hour).Unix(), now.Add(-time.Minute).Unix(),
+	)
+	if err != nil {
+		t.Fatalf("SignDirectDeviceCert expired: %v", err)
+	}
+	decExpired, err := tonACL.AuthorizeWithCert(ctx, eveLaptop.ADNLID, expiredCert)
+	if err != nil || decExpired.Allowed {
+		t.Fatalf("expected expired cert rejected, got dec=%+v err=%v", decExpired, err)
+	}
+
+	// Revoked device in MeshACL is rejected even with a valid NFT + valid DeviceCert.
+	revokedCert, err := auth.SignDirectDeviceCert(
+		bobWalletPriv, bobWalletAddr.String(), contractAddr.String(),
+		revokedLaptop.ADNLID, bobNFTItem.String(),
+		now.Unix(), now.Add(time.Hour).Unix(),
+	)
+	if err != nil {
+		t.Fatalf("SignDirectDeviceCert revoked: %v", err)
+	}
+	decRevoked, err := tonACL.AuthorizeWithCert(ctx, revokedLaptop.ADNLID, revokedCert)
+	if err != nil || decRevoked.Allowed {
+		t.Fatalf("expected revoked device rejected despite valid NFT cert, got dec=%+v err=%v", decRevoked, err)
+	}
+
+	// Transferred NFT: Bob transfers NFT to Charlie; after CacheTTL expiry Bob's laptop is rejected.
+	mock.setNFT(bobNFTItem, &mockOnChainNFT{
+		initialized: true,
+		index:       7,
+		collection:  collectionAddr,
+		owner:       charlieWalletAddr,
+	})
+	now = now.Add(35 * time.Second)
+	decTransferred, err := tonACL.AuthorizeWithCert(ctx, bobLaptop.ADNLID, tonProofCert)
+	if err != nil || decTransferred.Allowed {
+		t.Fatalf("expected Bob denied after NFT transfer + cache expiry, got dec=%+v err=%v", decTransferred, err)
 	}
 }

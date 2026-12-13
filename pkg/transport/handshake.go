@@ -12,16 +12,18 @@ import (
 	"net"
 	"time"
 
+	"github.com/Aloeidae/ton-mesh/pkg/auth"
 	"github.com/Aloeidae/ton-mesh/pkg/types"
 	"golang.org/x/crypto/curve25519"
 	"golang.org/x/crypto/hkdf"
 )
 
 const (
-	handshakeVersion   byte = 0x01
-	handshakeReject    byte = 0x00
-	helloSize               = 1 + 32 + 32 + 32 + 32 // 129 bytes
-	maxHandshakeErrLen      = 512
+	handshakeVersion        byte = 0x01
+	handshakeFlagDeviceCert byte = 0x80
+	handshakeReject         byte = 0x00
+	helloSize                    = 1 + 32 + 32 + 32 + 32 // 129 bytes
+	maxHandshakeErrLen           = 512
 )
 
 var (
@@ -44,10 +46,11 @@ func DeriveADNLID(pub ed25519.PublicKey) types.ADNLID {
 }
 
 type HandshakeResult struct {
-	RemoteID  types.ADNLID
-	RemotePub ed25519.PublicKey
-	PeerInfo  *types.PeerInfo
-	Conn      *EncryptedConn
+	RemoteID   types.ADNLID
+	RemotePub  ed25519.PublicKey
+	PeerInfo   *types.PeerInfo
+	RemoteCert *auth.DeviceCert
+	Conn       *EncryptedConn
 }
 
 type helloMsg struct {
@@ -159,11 +162,61 @@ func readRejectReason(r io.Reader) string {
 	return string(msg)
 }
 
+func encodeOptionalCert(cert *auth.DeviceCert) ([]byte, error) {
+	if cert == nil {
+		return nil, nil
+	}
+	raw, err := cert.MarshalJSONBytes()
+	if err != nil {
+		return nil, fmt.Errorf("transport: encode device cert: %w", err)
+	}
+	out := make([]byte, 2+len(raw))
+	binary.BigEndian.PutUint16(out[:2], uint16(len(raw)))
+	copy(out[2:], raw)
+	return out, nil
+}
+
+func readOptionalCert(r io.Reader) (*auth.DeviceCert, []byte, error) {
+	var lenBuf [2]byte
+	if _, err := io.ReadFull(r, lenBuf[:]); err != nil {
+		return nil, nil, fmt.Errorf("transport: read device cert length: %w", err)
+	}
+	certLen := int(binary.BigEndian.Uint16(lenBuf[:]))
+	if certLen > auth.MaxDeviceCertBytes {
+		return nil, nil, fmt.Errorf("transport: %w (%d bytes)", auth.ErrCertTooLarge, certLen)
+	}
+	wire := make([]byte, 2+certLen)
+	copy(wire[:2], lenBuf[:])
+	if certLen == 0 {
+		return nil, wire, nil
+	}
+	if _, err := io.ReadFull(r, wire[2:]); err != nil {
+		return nil, nil, fmt.Errorf("transport: read device cert body: %w", err)
+	}
+	cert, err := auth.ParseDeviceCertJSON(wire[2:])
+	if err != nil {
+		return nil, nil, fmt.Errorf("transport: parse device cert: %w", err)
+	}
+	return cert, wire, nil
+}
+
 func checkACL(ctx context.Context, acl types.ACLProvider, id types.ADNLID) (*types.PeerInfo, error) {
+	return checkACLWithCert(ctx, acl, id, nil)
+}
+
+func checkACLWithCert(ctx context.Context, acl types.ACLProvider, id types.ADNLID, cert *auth.DeviceCert) (*types.PeerInfo, error) {
 	if acl == nil {
 		return nil, nil
 	}
-	decision, err := acl.IsAuthorized(ctx, id)
+	var (
+		decision *types.ACLDecision
+		err      error
+	)
+	if certACL, ok := acl.(auth.CertACLProvider); ok {
+		decision, err = certACL.AuthorizeWithCert(ctx, id, cert)
+	} else {
+		decision, err = acl.IsAuthorized(ctx, id)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrUnauthorized, err)
 	}
@@ -185,6 +238,20 @@ func ClientHandshake(
 	meshID [32]byte,
 	acl types.ACLProvider,
 	expectedRemoteID types.ADNLID,
+	timeout time.Duration,
+) (*HandshakeResult, error) {
+	return ClientHandshakeWithCert(ctx, conn, priv, meshID, acl, expectedRemoteID, nil, timeout)
+}
+
+// ClientHandshakeWithCert runs the v1 handshake and optionally attaches localCert in the signed transcript.
+func ClientHandshakeWithCert(
+	ctx context.Context,
+	conn net.Conn,
+	priv ed25519.PrivateKey,
+	meshID [32]byte,
+	acl types.ACLProvider,
+	expectedRemoteID types.ADNLID,
+	localCert *auth.DeviceCert,
 	timeout time.Duration,
 ) (*HandshakeResult, error) {
 	if timeout <= 0 {
@@ -213,15 +280,24 @@ func ClientHandshake(
 		return nil, err
 	}
 
+	certWire, err := encodeOptionalCert(localCert)
+	if err != nil {
+		return nil, err
+	}
+
 	pub := priv.Public().(ed25519.PublicKey)
+	initVer := handshakeVersion
+	if len(certWire) > 0 {
+		initVer |= handshakeFlagDeviceCert
+	}
 	initMsg := helloMsg{
-		version: handshakeVersion,
+		version: initVer,
 		meshID:  meshID,
 		ephPub:  ephPub,
 		nonce:   nonce,
 	}
 	copy(initMsg.staticPub[:], pub)
-	initBytes := initMsg.marshal()
+	initBytes := append(initMsg.marshal(), certWire...)
 
 	if _, err := conn.Write(initBytes); err != nil {
 		return nil, fmt.Errorf("transport: send client hello: %w", err)
@@ -235,19 +311,36 @@ func ClientHandshake(
 		reason := readRejectReason(conn)
 		return nil, fmt.Errorf("transport: remote rejected handshake: %s", reason)
 	}
-	if first[0] != handshakeVersion {
+	respBaseVer := first[0] &^ handshakeFlagDeviceCert
+	respHasCert := (first[0] & handshakeFlagDeviceCert) != 0
+	if respBaseVer != handshakeVersion {
 		return nil, fmt.Errorf("transport: unsupported handshake version 0x%02x", first[0])
 	}
 
-	respPacket := make([]byte, helloSize+ed25519.SignatureSize)
-	respPacket[0] = first[0]
-	if _, err := io.ReadFull(conn, respPacket[1:]); err != nil {
+	respHelloBuf := make([]byte, helloSize)
+	respHelloBuf[0] = first[0]
+	if _, err := io.ReadFull(conn, respHelloBuf[1:]); err != nil {
 		return nil, fmt.Errorf("transport: read server hello: %w", err)
 	}
-	respBytes := respPacket[:helloSize]
-	respSig := respPacket[helloSize:]
+	respBytes := respHelloBuf
 
-	respMsg, err := unmarshalHello(respBytes)
+	var remoteCert *auth.DeviceCert
+	if respHasCert {
+		var respCertWire []byte
+		remoteCert, respCertWire, err = readOptionalCert(conn)
+		if err != nil {
+			writeReject(conn, err.Error())
+			return nil, err
+		}
+		respBytes = append(respBytes, respCertWire...)
+	}
+
+	respSig := make([]byte, ed25519.SignatureSize)
+	if _, err := io.ReadFull(conn, respSig); err != nil {
+		return nil, fmt.Errorf("transport: read server signature: %w", err)
+	}
+
+	respMsg, err := unmarshalHello(respHelloBuf)
 	if err != nil {
 		return nil, err
 	}
@@ -269,7 +362,7 @@ func ClientHandshake(
 		return nil, ErrInvalidHandshakeSig
 	}
 
-	peerInfo, err := checkACL(ctx, acl, remoteID)
+	peerInfo, err := checkACLWithCert(ctx, acl, remoteID, remoteCert)
 	if err != nil {
 		writeReject(conn, err.Error())
 		return nil, err
@@ -299,10 +392,11 @@ func ClientHandshake(
 		return nil, err
 	}
 	return &HandshakeResult{
-		RemoteID:  remoteID,
-		RemotePub: remotePub,
-		PeerInfo:  peerInfo,
-		Conn:      encConn,
+		RemoteID:   remoteID,
+		RemotePub:  remotePub,
+		PeerInfo:   peerInfo,
+		RemoteCert: remoteCert,
+		Conn:       encConn,
 	}, nil
 }
 
@@ -313,6 +407,19 @@ func ServerHandshake(
 	priv ed25519.PrivateKey,
 	meshID [32]byte,
 	acl types.ACLProvider,
+	timeout time.Duration,
+) (*HandshakeResult, error) {
+	return ServerHandshakeWithCert(ctx, conn, priv, meshID, acl, nil, timeout)
+}
+
+// ServerHandshakeWithCert runs the v1 responder handshake and verifies any peer-presented DeviceCert.
+func ServerHandshakeWithCert(
+	ctx context.Context,
+	conn net.Conn,
+	priv ed25519.PrivateKey,
+	meshID [32]byte,
+	acl types.ACLProvider,
+	localCert *auth.DeviceCert,
 	timeout time.Duration,
 ) (*HandshakeResult, error) {
 	if timeout <= 0 {
@@ -331,18 +438,33 @@ func ServerHandshake(
 		_ = conn.SetDeadline(time.Time{})
 	}()
 
-	initBytes := make([]byte, helloSize)
-	if _, err := io.ReadFull(conn, initBytes); err != nil {
+	initHelloBuf := make([]byte, helloSize)
+	if _, err := io.ReadFull(conn, initHelloBuf); err != nil {
 		return nil, fmt.Errorf("transport: read client hello: %w", err)
 	}
-	initMsg, err := unmarshalHello(initBytes)
+	initMsg, err := unmarshalHello(initHelloBuf)
 	if err != nil {
 		return nil, err
 	}
-	if initMsg.version != handshakeVersion {
+	clientBaseVer := initMsg.version &^ handshakeFlagDeviceCert
+	clientHasCert := (initMsg.version & handshakeFlagDeviceCert) != 0
+	if clientBaseVer != handshakeVersion {
 		writeReject(conn, "unsupported handshake version")
 		return nil, fmt.Errorf("transport: unsupported handshake version 0x%02x", initMsg.version)
 	}
+
+	initBytes := initHelloBuf
+	var remoteCert *auth.DeviceCert
+	if clientHasCert {
+		var certWire []byte
+		remoteCert, certWire, err = readOptionalCert(conn)
+		if err != nil {
+			writeReject(conn, err.Error())
+			return nil, err
+		}
+		initBytes = append(initBytes, certWire...)
+	}
+
 	if initMsg.meshID != meshID {
 		writeReject(conn, ErrMeshIDMismatch.Error())
 		return nil, ErrMeshIDMismatch
@@ -351,7 +473,7 @@ func ServerHandshake(
 	remotePub := ed25519.PublicKey(append([]byte(nil), initMsg.staticPub[:]...))
 	remoteID := DeriveADNLID(remotePub)
 
-	peerInfo, err := checkACL(ctx, acl, remoteID)
+	peerInfo, err := checkACLWithCert(ctx, acl, remoteID, remoteCert)
 	if err != nil {
 		writeReject(conn, err.Error())
 		return nil, err
@@ -374,20 +496,30 @@ func ServerHandshake(
 	}
 	defer clear(sharedSecret)
 
+	var respCertWire []byte
+	respVer := handshakeVersion
+	if localCert != nil && clientHasCert {
+		respCertWire, err = encodeOptionalCert(localCert)
+		if err != nil {
+			return nil, err
+		}
+		if len(respCertWire) > 0 {
+			respVer |= handshakeFlagDeviceCert
+		}
+	}
+
 	pub := priv.Public().(ed25519.PublicKey)
 	respMsg := helloMsg{
-		version: handshakeVersion,
+		version: respVer,
 		meshID:  meshID,
 		ephPub:  ephPub,
 		nonce:   nonce,
 	}
 	copy(respMsg.staticPub[:], pub)
-	respBytes := respMsg.marshal()
+	respBytes := append(respMsg.marshal(), respCertWire...)
 
 	respSig := ed25519.Sign(priv, respTranscriptDigest(initBytes, respBytes))
-	respPacket := make([]byte, helloSize+ed25519.SignatureSize)
-	copy(respPacket[:helloSize], respBytes)
-	copy(respPacket[helloSize:], respSig)
+	respPacket := append(append([]byte(nil), respBytes...), respSig...)
 
 	if _, err := conn.Write(respPacket); err != nil {
 		return nil, fmt.Errorf("transport: send server hello: %w", err)
@@ -423,9 +555,10 @@ func ServerHandshake(
 		return nil, err
 	}
 	return &HandshakeResult{
-		RemoteID:  remoteID,
-		RemotePub: remotePub,
-		PeerInfo:  peerInfo,
-		Conn:      encConn,
+		RemoteID:   remoteID,
+		RemotePub:  remotePub,
+		PeerInfo:   peerInfo,
+		RemoteCert: remoteCert,
+		Conn:       encConn,
 	}, nil
 }

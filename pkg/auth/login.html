@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ton-mesh Wallet Login</title>
+  <script src="https://unpkg.com/@tonconnect/ui@2.0.9/dist/tonconnect-ui.min.js"></script>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0b1017;
+      --card: #121a24;
+      --border: #223042;
+      --text: #e6edf3;
+      --muted: #8b9bb0;
+      --accent: #0098ea;
+      --ok: #2ea043;
+      --err: #f85149;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      padding: 24px;
+    }
+    .card {
+      width: 100%;
+      max-width: 560px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 28px;
+    }
+    h1 {
+      margin: 0 0 8px 0;
+      font-size: 22px;
+      font-weight: 600;
+    }
+    p.sub {
+      margin: 0 0 20px 0;
+      color: var(--muted);
+      font-size: 14px;
+      line-height: 1.5;
+    }
+    .details {
+      background: #0d141d;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+      margin-bottom: 22px;
+      font-size: 13px;
+    }
+    .row {
+      margin-bottom: 10px;
+    }
+    .row:last-child {
+      margin-bottom: 0;
+    }
+    .label {
+      color: var(--muted);
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      margin-bottom: 3px;
+    }
+    .val {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      word-break: break-all;
+      color: var(--text);
+    }
+    .connect-wrap {
+      display: flex;
+      justify-content: center;
+      margin: 18px 0;
+    }
+    .status {
+      margin-top: 16px;
+      padding: 12px 14px;
+      border-radius: 8px;
+      font-size: 14px;
+      line-height: 1.45;
+      display: none;
+    }
+    .status.info {
+      display: block;
+      background: rgba(0, 152, 234, 0.12);
+      border: 1px solid rgba(0, 152, 234, 0.4);
+      color: #8fd4ff;
+    }
+    .status.ok {
+      display: block;
+      background: rgba(46, 160, 67, 0.14);
+      border: 1px solid rgba(46, 160, 67, 0.45);
+      color: #7ee787;
+    }
+    .status.err {
+      display: block;
+      background: rgba(248, 81, 73, 0.14);
+      border: 1px solid rgba(248, 81, 73, 0.45);
+      color: #ffa198;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Authorize Device for ton-mesh</h1>
+    <p class="sub">
+      Connect your TON wallet to sign a TonConnect v2 <code>ton_proof</code> binding this device ADNL key to your TEP-62 NFT. No transaction or gas fee is required.
+    </p>
+
+    <div class="details">
+      <div class="row">
+        <div class="label">Device ADNL ID</div>
+        <div class="val" id="device-adnl">Loading...</div>
+      </div>
+      <div class="row">
+        <div class="label">MeshACL Contract</div>
+        <div class="val" id="mesh-contract">Loading...</div>
+      </div>
+      <div class="row">
+        <div class="label">NFT Item Address</div>
+        <div class="val" id="nft-item">Loading...</div>
+      </div>
+      <div class="row">
+        <div class="label">Certificate Expires (UTC)</div>
+        <div class="val" id="expires-at">Loading...</div>
+      </div>
+    </div>
+
+    <div class="connect-wrap">
+      <div id="ton-connect-btn"></div>
+    </div>
+
+    <div class="status" id="status"></div>
+  </div>
+
+  <script>
+    (async function () {
+      const statusEl = document.getElementById("status");
+      function setStatus(kind, msg) {
+        statusEl.className = "status " + kind;
+        statusEl.textContent = msg;
+      }
+
+      let challenge;
+      try {
+        const res = await fetch("/api/challenge");
+        if (!res.ok) throw new Error("Failed to load login challenge: HTTP " + res.status);
+        challenge = await res.json();
+      } catch (err) {
+        setStatus("err", err.message || String(err));
+        return;
+      }
+
+      document.getElementById("device-adnl").textContent = challenge.device_adnl_id;
+      document.getElementById("mesh-contract").textContent = challenge.mesh_contract;
+      document.getElementById("nft-item").textContent = challenge.nft_item_address;
+      document.getElementById("expires-at").textContent = new Date(challenge.expires_at * 1000).toISOString();
+
+      if (!window.TON_CONNECT_UI || !window.TON_CONNECT_UI.TonConnectUI) {
+        setStatus("err", "Failed to load @tonconnect/ui script. Check internet access and reload.");
+        return;
+      }
+
+      const tonConnectUI = new TON_CONNECT_UI.TonConnectUI({
+        manifestUrl: challenge.manifest_url,
+        buttonRootId: "ton-connect-btn"
+      });
+
+      // Clear stale wallet session so the wallet prompts for a fresh ton_proof signature.
+      if (tonConnectUI.connected) {
+        try { await tonConnectUI.disconnect(); } catch (_) {}
+      }
+
+      tonConnectUI.setConnectRequestParameters({
+        state: "ready",
+        value: { tonProof: challenge.payload }
+      });
+
+      let completed = false;
+      tonConnectUI.onStatusChange(async (wallet) => {
+        if (completed || !wallet) return;
+
+        const proofItem = wallet.connectItems && wallet.connectItems.tonProof;
+        if (!proofItem || !("proof" in proofItem)) {
+          setStatus("err", "Wallet connected without a ton_proof signature. Disconnect and try again.");
+          return;
+        }
+        const proof = proofItem.proof;
+        const pubkey = wallet.account && wallet.account.publicKey;
+        if (!pubkey) {
+          setStatus("err", "Wallet did not provide an Ed25519 public key.");
+          return;
+        }
+
+        setStatus("info", "Verifying ton_proof signature locally...");
+        try {
+          const resp = await fetch("/api/complete", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              wallet_address: wallet.account.address,
+              wallet_pubkey: pubkey,
+              domain: proof.domain && proof.domain.value ? proof.domain.value : "",
+              timestamp: proof.timestamp,
+              payload: proof.payload,
+              signature: proof.signature
+            })
+          });
+          const data = await resp.json();
+          if (!resp.ok || !data.ok) {
+            throw new Error(data.error || ("Verification failed: HTTP " + resp.status));
+          }
+          completed = true;
+          setStatus("ok", "Device certificate verified and saved to " + data.out_path + ". You can close this tab.");
+        } catch (err) {
+          setStatus("err", err.message || String(err));
+        }
+      });
+    })();
+  </script>
+</body>
+</html>

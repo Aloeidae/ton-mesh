@@ -93,6 +93,7 @@ func (p *PeerInfo) HasRole(role uint32) bool {
 
 type ACLDecision struct {
 	Allowed   bool      `json:"allowed"`
+	NeedsCert bool      `json:"needs_cert,omitempty"`
 	Peer      *PeerInfo `json:"peer,omitempty"`
 	Reason    string    `json:"reason,omitempty"`
 	CheckedAt time.Time `json:"checked_at"`

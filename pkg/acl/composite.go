@@ -6,6 +6,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/Aloeidae/ton-mesh/pkg/auth"
 	"github.com/Aloeidae/ton-mesh/pkg/types"
 )
 
@@ -21,7 +22,10 @@ type CompositeACL struct {
 	policy    CompositePolicy
 }
 
-var _ types.ACLProvider = (*CompositeACL)(nil)
+var (
+	_ types.ACLProvider    = (*CompositeACL)(nil)
+	_ auth.CertACLProvider = (*CompositeACL)(nil)
+)
 
 func NewCompositeACL(providers ...types.ACLProvider) *CompositeACL {
 	return NewCompositeACLWithPolicy(PolicyFirstAllow, providers...)
@@ -41,6 +45,10 @@ func NewCompositeACLWithPolicy(policy CompositePolicy, providers ...types.ACLPro
 }
 
 func (c *CompositeACL) IsAuthorized(ctx context.Context, id types.ADNLID) (*types.ACLDecision, error) {
+	return c.AuthorizeWithCert(ctx, id, nil)
+}
+
+func (c *CompositeACL) AuthorizeWithCert(ctx context.Context, id types.ADNLID, cert *auth.DeviceCert) (*types.ACLDecision, error) {
 	now := time.Now().UTC()
 	if err := ctx.Err(); err != nil {
 		return &types.ACLDecision{
@@ -59,13 +67,22 @@ func (c *CompositeACL) IsAuthorized(ctx context.Context, id types.ADNLID) (*type
 
 	switch c.policy {
 	case PolicyRequireAll:
-		return c.evalRequireAll(ctx, id, now)
+		return c.evalRequireAll(ctx, id, cert, now)
 	default:
-		return c.evalFirstAllow(ctx, id, now)
+		return c.evalFirstAllow(ctx, id, cert, now)
 	}
 }
 
-func (c *CompositeACL) evalFirstAllow(ctx context.Context, id types.ADNLID, now time.Time) (*types.ACLDecision, error) {
+func evalProviderWithCert(ctx context.Context, p types.ACLProvider, id types.ADNLID, cert *auth.DeviceCert) (*types.ACLDecision, error) {
+	if cert != nil {
+		if certProv, ok := p.(auth.CertACLProvider); ok {
+			return certProv.AuthorizeWithCert(ctx, id, cert)
+		}
+	}
+	return p.IsAuthorized(ctx, id)
+}
+
+func (c *CompositeACL) evalFirstAllow(ctx context.Context, id types.ADNLID, cert *auth.DeviceCert, now time.Time) (*types.ACLDecision, error) {
 	var (
 		firstAllow *types.ACLDecision
 		lastDeny   *types.ACLDecision
@@ -73,7 +90,7 @@ func (c *CompositeACL) evalFirstAllow(ctx context.Context, id types.ADNLID, now 
 	)
 
 	for _, p := range c.providers {
-		dec, err := p.IsAuthorized(ctx, id)
+		dec, err := evalProviderWithCert(ctx, p, id, cert)
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -114,10 +131,10 @@ func (c *CompositeACL) evalFirstAllow(ctx context.Context, id types.ADNLID, now 
 	}, nil
 }
 
-func (c *CompositeACL) evalRequireAll(ctx context.Context, id types.ADNLID, now time.Time) (*types.ACLDecision, error) {
+func (c *CompositeACL) evalRequireAll(ctx context.Context, id types.ADNLID, cert *auth.DeviceCert, now time.Time) (*types.ACLDecision, error) {
 	var combinedPeer *types.PeerInfo
 	for _, p := range c.providers {
-		dec, err := p.IsAuthorized(ctx, id)
+		dec, err := evalProviderWithCert(ctx, p, id, cert)
 		if err != nil {
 			return &types.ACLDecision{
 				Allowed:   false,

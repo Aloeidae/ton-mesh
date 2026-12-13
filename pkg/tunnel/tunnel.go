@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/Aloeidae/ton-mesh/pkg/acl"
+	"github.com/Aloeidae/ton-mesh/pkg/auth"
 	"github.com/Aloeidae/ton-mesh/pkg/identity"
 	"github.com/Aloeidae/ton-mesh/pkg/transport"
 	"github.com/Aloeidae/ton-mesh/pkg/types"
@@ -288,6 +289,7 @@ func LoadPeerNFTBindingsFile(path string) (map[types.ADNLID]acl.PeerNFTBinding, 
 
 type ExposeConfig struct {
 	Identity         *identity.Identity
+	DeviceCert       *auth.DeviceCert
 	TargetAddr       string
 	ListenAddr       string
 	Transport        string
@@ -360,6 +362,7 @@ func NewExposer(cfg ExposeConfig) (*Exposer, error) {
 		Transport:        cfg.Transport,
 		ListenAddr:       cfg.ListenAddr,
 		ACL:              cfg.ACL,
+		DeviceCert:       cfg.DeviceCert,
 		EnablePQC:        cfg.EnablePQC,
 		HandshakeTimeout: cfg.HandshakeTimeout,
 		DialTimeout:      cfg.DialTimeout,
@@ -465,6 +468,7 @@ func (e *Exposer) Close() error {
 
 type ConnectConfig struct {
 	Identity         *identity.Identity
+	DeviceCert       *auth.DeviceCert
 	RemoteAddr       string
 	Peer             string
 	ListenAddr       string
@@ -723,14 +727,14 @@ func (c *Connector) getOrDialSession(ctx context.Context) (*yamux.Session, error
 
 	var hsRes *transport.HandshakeResult
 	if c.cfg.EnablePQC {
-		hsRes, err = transport.ClientHandshakePQC(
+		hsRes, err = transport.ClientHandshakePQCWithCert(
 			ctx, rawConn, c.cfg.Identity.PrivateKey, c.cfg.MeshID,
-			c.peerACL, c.peerSpec.ExactID, c.cfg.HandshakeTimeout,
+			c.peerACL, c.peerSpec.ExactID, c.cfg.DeviceCert, c.cfg.HandshakeTimeout,
 		)
 	} else {
-		hsRes, err = transport.ClientHandshake(
+		hsRes, err = transport.ClientHandshakeWithCert(
 			ctx, rawConn, c.cfg.Identity.PrivateKey, c.cfg.MeshID,
-			c.peerACL, c.peerSpec.ExactID, c.cfg.HandshakeTimeout,
+			c.peerACL, c.peerSpec.ExactID, c.cfg.DeviceCert, c.cfg.HandshakeTimeout,
 		)
 	}
 	if err != nil {

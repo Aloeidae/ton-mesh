@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Aloeidae/ton-mesh/pkg/auth"
 	"github.com/Aloeidae/ton-mesh/pkg/types"
 	"github.com/xssnick/tonutils-go/address"
 	"github.com/xssnick/tonutils-go/liteclient"
@@ -29,7 +31,10 @@ const (
 	GetterGetPeer          = "get_peer"
 	GetterIsAuthorized     = "is_authorized"
 	GetterGetNFTData       = "get_nft_data"
+	GetterGetPublicKey     = "get_public_key"
 	BlindedIDDomain        = "ton-mesh:acl:v1"
+
+	maxAuxCacheEntries = 4096
 
 	MeshModeWhitelist          uint8 = 0
 	MeshModeOpenWithRevocation uint8 = 1
@@ -87,8 +92,10 @@ var (
 	ErrNFTNotInitialized      = errors.New("TEP-62 NFT item is not initialized")
 	ErrNFTCollectionMismatch  = errors.New("TEP-62 NFT collection mismatch")
 	ErrNFTOwnerMismatch       = errors.New("TEP-62 NFT owner mismatch")
-	ErrNFTMissingBinding      = errors.New("peer missing TEP-62 NFT item mapping")
-	ErrNFTMissingCollection   = errors.New("NFT-gated mesh missing nft_collection address")
+	ErrNFTMissingBinding       = errors.New("peer missing TEP-62 NFT item mapping")
+	ErrNFTMissingCollection    = errors.New("NFT-gated mesh missing nft_collection address")
+	ErrWalletPublicKeyMismatch = errors.New("on-chain wallet get_public_key mismatch")
+	ErrDeviceCertInvalid       = errors.New("invalid device certificate")
 )
 
 type MeshInfo struct {
@@ -143,6 +150,21 @@ type meshInfoCacheEntry struct {
 	expiresAt time.Time
 }
 
+type certCacheKey struct {
+	id         types.ADNLID
+	certDigest [32]byte
+}
+
+type walletPubKeyCacheEntry struct {
+	pubKey    [ed25519.PublicKeySize]byte
+	expiresAt time.Time
+}
+
+type nftDataCacheEntry struct {
+	data      *NFTItemData
+	expiresAt time.Time
+}
+
 type TONContractACL struct {
 	client        TONGetterClient
 	contract      *address.Address
@@ -152,13 +174,19 @@ type TONContractACL struct {
 	clock         func() time.Time
 	closeFn       func()
 
-	mu            sync.RWMutex
-	cache         map[types.ADNLID]aclCacheEntry
-	meshInfoCache *meshInfoCacheEntry
-	peerNFTs      map[types.ADNLID]parsedNFTBinding
+	mu                sync.RWMutex
+	cache             map[types.ADNLID]aclCacheEntry
+	certCache         map[certCacheKey]aclCacheEntry
+	walletPubKeyCache map[string]walletPubKeyCacheEntry
+	nftCache          map[string]nftDataCacheEntry
+	meshInfoCache     *meshInfoCacheEntry
+	peerNFTs          map[types.ADNLID]parsedNFTBinding
 }
 
-var _ types.ACLProvider = (*TONContractACL)(nil)
+var (
+	_ types.ACLProvider    = (*TONContractACL)(nil)
+	_ auth.CertACLProvider = (*TONContractACL)(nil)
+)
 
 func NewTONContractACL(cfg TONContractACLConfig) (*TONContractACL, error) {
 	if cfg.Client == nil {
@@ -210,15 +238,18 @@ func NewTONContractACL(cfg TONContractACLConfig) (*TONContractACL, error) {
 	}
 
 	return &TONContractACL{
-		client:        cfg.Client,
-		contract:      contract,
-		cacheTTL:      ttl,
-		blindSalt:     saltCopy,
-		nftCollection: nftCollection,
-		clock:         clock,
-		closeFn:       cfg.CloseFunc,
-		cache:         make(map[types.ADNLID]aclCacheEntry),
-		peerNFTs:      peerNFTs,
+		client:            cfg.Client,
+		contract:          contract,
+		cacheTTL:          ttl,
+		blindSalt:         saltCopy,
+		nftCollection:     nftCollection,
+		clock:             clock,
+		closeFn:           cfg.CloseFunc,
+		cache:             make(map[types.ADNLID]aclCacheEntry),
+		certCache:         make(map[certCacheKey]aclCacheEntry),
+		walletPubKeyCache: make(map[string]walletPubKeyCacheEntry),
+		nftCache:          make(map[string]nftDataCacheEntry),
+		peerNFTs:          peerNFTs,
 	}, nil
 }
 
@@ -372,6 +403,75 @@ func (a *TONContractACL) VerifyNFTOwnership(ctx context.Context, nftItemAddr, ex
 	return a.verifyNFTOwnershipAtBlock(ctx, block, itemAddr, expectedCol, expectedOwner)
 }
 
+// VerifyWalletPublicKey calls standard TON wallet get_public_key and compares it against expectedPubKey.
+func (a *TONContractACL) VerifyWalletPublicKey(ctx context.Context, walletAddr string, expectedPubKey ed25519.PublicKey) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(expectedPubKey) != ed25519.PublicKeySize {
+		return fmt.Errorf("%w: invalid expected public key length %d", ErrWalletPublicKeyMismatch, len(expectedPubKey))
+	}
+	parsedWallet, err := parseTONAddress(strings.TrimSpace(walletAddr))
+	if err != nil {
+		return fmt.Errorf("%w: wallet %q: %v", ErrInvalidTONAddress, walletAddr, err)
+	}
+
+	now := a.now()
+	if cachedPub, ok := a.getCachedWalletPubKey(parsedWallet.StringRaw(), now); ok {
+		if subtle.ConstantTimeCompare(cachedPub[:], expectedPubKey) != 1 {
+			return ErrWalletPublicKeyMismatch
+		}
+		return nil
+	}
+
+	block, err := a.client.CurrentMasterchainInfo(ctx)
+	if err != nil {
+		return fmt.Errorf("ton masterchain info: %w", err)
+	}
+	return a.verifyWalletPublicKeyAtBlock(ctx, block, parsedWallet, expectedPubKey, now)
+}
+
+// AuthorizeWithCert verifies a peer using on-chain MeshACL and an optional wallet-signed DeviceCert.
+func (a *TONContractACL) AuthorizeWithCert(ctx context.Context, id types.ADNLID, cert *auth.DeviceCert) (*types.ACLDecision, error) {
+	if cert == nil {
+		return a.IsAuthorized(ctx, id)
+	}
+
+	now := a.now()
+	if err := ctx.Err(); err != nil {
+		return &types.ACLDecision{
+			Allowed:   false,
+			Reason:    "context cancelled",
+			CheckedAt: now,
+		}, err
+	}
+	if id.IsZero() {
+		return &types.ACLDecision{
+			Allowed:   false,
+			Reason:    "zero ADNL ID",
+			CheckedAt: now,
+		}, nil
+	}
+
+	cacheKey := certCacheKey{id: id, certDigest: cert.Digest()}
+	if cached, ok := a.getCachedCert(cacheKey, now); ok {
+		if !cached.Allowed || now.Unix() <= cert.ExpiresAt {
+			return cached, nil
+		}
+	}
+
+	block, err := a.client.CurrentMasterchainInfo(ctx)
+	if err != nil {
+		return &types.ACLDecision{
+			Allowed:   false,
+			Reason:    fmt.Sprintf("masterchain info query failed: %v", err),
+			CheckedAt: now,
+		}, fmt.Errorf("ton masterchain info: %w", err)
+	}
+
+	return a.evaluateWithCertAtBlock(ctx, block, id, cert, cacheKey, now)
+}
+
 // IsAuthorized fails closed (Allowed=false) on any RPC or TVM error.
 func (a *TONContractACL) IsAuthorized(ctx context.Context, id types.ADNLID) (*types.ACLDecision, error) {
 	now := a.now()
@@ -454,12 +554,22 @@ func (a *TONContractACL) ListPeers(ctx context.Context) ([]*types.PeerInfo, erro
 func (a *TONContractACL) Invalidate(id types.ADNLID) {
 	a.mu.Lock()
 	delete(a.cache, id)
+	for k := range a.certCache {
+		if k.id == id {
+			delete(a.certCache, k)
+		}
+	}
+	clear(a.walletPubKeyCache)
+	clear(a.nftCache)
 	a.mu.Unlock()
 }
 
 func (a *TONContractACL) InvalidateAll() {
 	a.mu.Lock()
 	clear(a.cache)
+	clear(a.certCache)
+	clear(a.walletPubKeyCache)
+	clear(a.nftCache)
 	a.meshInfoCache = nil
 	a.mu.Unlock()
 }
@@ -476,6 +586,9 @@ func (a *TONContractACL) Sync(ctx context.Context) error {
 
 	a.mu.Lock()
 	a.meshInfoCache = nil
+	clear(a.certCache)
+	clear(a.walletPubKeyCache)
+	clear(a.nftCache)
 	ids := make([]types.ADNLID, 0, len(a.cache))
 	for id := range a.cache {
 		ids = append(ids, id)
@@ -565,6 +678,7 @@ func (a *TONContractACL) evaluateAtBlock(ctx context.Context, block *ton.BlockID
 		if err := a.verifyPeerNFTAtBlock(ctx, block, id, meshInfo); err != nil {
 			dec := &types.ACLDecision{
 				Allowed:   false,
+				NeedsCert: errors.Is(err, ErrNFTMissingBinding),
 				Peer:      peer,
 				Reason:    err.Error(),
 				CheckedAt: now,
@@ -623,21 +737,209 @@ func (a *TONContractACL) getMeshInfoAtBlock(ctx context.Context, block *ton.Bloc
 	return info, nil
 }
 
-func (a *TONContractACL) verifyPeerNFTAtBlock(ctx context.Context, block *ton.BlockIDExt, id types.ADNLID, meshInfo *MeshInfo) error {
+func (a *TONContractACL) evaluateWithCertAtBlock(
+	ctx context.Context,
+	block *ton.BlockIDExt,
+	id types.ADNLID,
+	cert *auth.DeviceCert,
+	cacheKey certCacheKey,
+	now time.Time,
+) (*types.ACLDecision, error) {
+	peer, found, err := a.getPeerAtBlock(ctx, block, id)
+	if err != nil {
+		return &types.ACLDecision{
+			Allowed:   false,
+			Reason:    fmt.Sprintf("get_peer failed: %v", err),
+			CheckedAt: now,
+		}, err
+	}
+
+	if found && peer.Revoked {
+		dec := &types.ACLDecision{
+			Allowed:   false,
+			Peer:      peer,
+			Reason:    "peer revoked on-chain",
+			CheckedAt: now,
+		}
+		a.putCachedCert(cacheKey, dec, now, time.Time{})
+		return cloneDecision(dec), nil
+	}
+
+	if found && !peer.ExpiresAt.IsZero() && now.After(peer.ExpiresAt) {
+		dec := &types.ACLDecision{
+			Allowed:   false,
+			Peer:      peer,
+			Reason:    "peer authorization expired on-chain",
+			CheckedAt: now,
+		}
+		a.putCachedCert(cacheKey, dec, now, time.Time{})
+		return cloneDecision(dec), nil
+	}
+
+	allowedOnChain, err := a.isAuthorizedAtBlock(ctx, block, id, now)
+	if err != nil {
+		return &types.ACLDecision{
+			Allowed:   false,
+			Peer:      clonePeer(peer),
+			Reason:    fmt.Sprintf("is_authorized failed: %v", err),
+			CheckedAt: now,
+		}, err
+	}
+	if !allowedOnChain {
+		reason := "denied by on-chain is_authorized getter"
+		if !found {
+			reason = "peer not registered on-chain"
+		}
+		dec := &types.ACLDecision{
+			Allowed:   false,
+			Peer:      peer,
+			Reason:    reason,
+			CheckedAt: now,
+		}
+		a.putCachedCert(cacheKey, dec, now, time.Time{})
+		return cloneDecision(dec), nil
+	}
+
+	meshInfo, err := a.getMeshInfoAtBlock(ctx, block, now)
+	if err != nil {
+		return &types.ACLDecision{
+			Allowed:   false,
+			Peer:      clonePeer(peer),
+			Reason:    fmt.Sprintf("get_mesh_info failed: %v", err),
+			CheckedAt: now,
+		}, err
+	}
+
+	if meshInfo.Mode == MeshModeNFTGated || a.nftCollection != nil {
+		expectedCol, err := a.resolveNFTCollection(meshInfo)
+		if err != nil {
+			return &types.ACLDecision{
+				Allowed:   false,
+				Peer:      peer,
+				Reason:    err.Error(),
+				CheckedAt: now,
+			}, nil
+		}
+
+		if err := cert.VerifyCrypto(now, a.contract.String(), id); err != nil {
+			return &types.ACLDecision{
+				Allowed:   false,
+				Peer:      peer,
+				Reason:    fmt.Sprintf("%v: %v", ErrDeviceCertInvalid, err),
+				CheckedAt: now,
+			}, nil
+		}
+
+		walletAddr, err := cert.ParsedWalletAddress()
+		if err != nil {
+			return &types.ACLDecision{
+				Allowed:   false,
+				Peer:      peer,
+				Reason:    err.Error(),
+				CheckedAt: now,
+			}, nil
+		}
+		walletPub, err := cert.WalletPublicKeyBytes()
+		if err != nil {
+			return &types.ACLDecision{
+				Allowed:   false,
+				Peer:      peer,
+				Reason:    err.Error(),
+				CheckedAt: now,
+			}, nil
+		}
+		nftItemAddr, err := cert.ParsedNFTItemAddress()
+		if err != nil {
+			return &types.ACLDecision{
+				Allowed:   false,
+				Peer:      peer,
+				Reason:    err.Error(),
+				CheckedAt: now,
+			}, nil
+		}
+
+		if err := a.verifyWalletPublicKeyAtBlock(ctx, block, walletAddr, walletPub, now); err != nil {
+			dec := &types.ACLDecision{
+				Allowed:   false,
+				Peer:      peer,
+				Reason:    err.Error(),
+				CheckedAt: now,
+			}
+			if errors.Is(err, ErrWalletPublicKeyMismatch) {
+				return dec, nil
+			}
+			return dec, err
+		}
+
+		if _, err := a.verifyNFTOwnershipAtBlockCached(ctx, block, nftItemAddr, expectedCol, walletAddr, now); err != nil {
+			dec := &types.ACLDecision{
+				Allowed:   false,
+				Peer:      peer,
+				Reason:    err.Error(),
+				CheckedAt: now,
+			}
+			if isNFTVerificationDenial(err) {
+				a.putCachedCert(cacheKey, dec, now, time.Time{})
+				return cloneDecision(dec), nil
+			}
+			return dec, err
+		}
+
+		certExp := time.Unix(cert.ExpiresAt, 0).UTC()
+		if peer == nil {
+			peer = &types.PeerInfo{
+				ADNLID:    id,
+				Roles:     types.RoleMember,
+				ExpiresAt: certExp,
+			}
+		}
+		dec := &types.ACLDecision{
+			Allowed:   true,
+			Peer:      peer,
+			Reason:    "authorized via DeviceCert + wallet get_public_key + TEP-62 NFT",
+			CheckedAt: now,
+		}
+		a.putCachedCert(cacheKey, dec, now, certExp)
+		return cloneDecision(dec), nil
+	}
+
+	reason := "authorized on-chain"
+	if !found {
+		reason = "authorized by on-chain open mode"
+	}
+	dec := &types.ACLDecision{
+		Allowed:   true,
+		Peer:      peer,
+		Reason:    reason,
+		CheckedAt: now,
+	}
+	a.putCachedCert(cacheKey, dec, now, time.Time{})
+	return cloneDecision(dec), nil
+}
+
+func (a *TONContractACL) resolveNFTCollection(meshInfo *MeshInfo) (*address.Address, error) {
 	var onChainCol *address.Address
 	if meshInfo != nil && meshInfo.NFTCollection != nil && !meshInfo.NFTCollection.IsAddrNone() {
 		onChainCol = meshInfo.NFTCollection
 	}
 	cfgCol := a.nftCollection
 	if onChainCol != nil && cfgCol != nil && !onChainCol.Equals(cfgCol) {
-		return fmt.Errorf("%w: configured nft_collection does not match on-chain MeshACL", ErrNFTCollectionMismatch)
+		return nil, fmt.Errorf("%w: configured nft_collection does not match on-chain MeshACL", ErrNFTCollectionMismatch)
 	}
 	expectedCol := onChainCol
 	if expectedCol == nil {
 		expectedCol = cfgCol
 	}
 	if expectedCol == nil || expectedCol.IsAddrNone() {
-		return ErrNFTMissingCollection
+		return nil, ErrNFTMissingCollection
+	}
+	return expectedCol, nil
+}
+
+func (a *TONContractACL) verifyPeerNFTAtBlock(ctx context.Context, block *ton.BlockIDExt, id types.ADNLID, meshInfo *MeshInfo) error {
+	expectedCol, err := a.resolveNFTCollection(meshInfo)
+	if err != nil {
+		return err
 	}
 
 	binding, ok := a.lookupPeerNFT(id)
@@ -645,8 +947,92 @@ func (a *TONContractACL) verifyPeerNFTAtBlock(ctx context.Context, block *ton.Bl
 		return ErrNFTMissingBinding
 	}
 
-	_, err := a.verifyNFTOwnershipAtBlock(ctx, block, binding.itemAddr, expectedCol, binding.ownerAddr)
+	_, err = a.verifyNFTOwnershipAtBlock(ctx, block, binding.itemAddr, expectedCol, binding.ownerAddr)
 	return err
+}
+
+func (a *TONContractACL) verifyWalletPublicKeyAtBlock(
+	ctx context.Context,
+	block *ton.BlockIDExt,
+	walletAddr *address.Address,
+	expectedPubKey ed25519.PublicKey,
+	now time.Time,
+) error {
+	rawKey := walletAddr.StringRaw()
+	if cachedPub, ok := a.getCachedWalletPubKey(rawKey, now); ok {
+		if subtle.ConstantTimeCompare(cachedPub[:], expectedPubKey) != 1 {
+			return ErrWalletPublicKeyMismatch
+		}
+		return nil
+	}
+
+	res, err := a.client.RunGetMethod(ctx, block, walletAddr, GetterGetPublicKey)
+	if err != nil {
+		return fmt.Errorf("run %s on %s: %w", GetterGetPublicKey, walletAddr.String(), err)
+	}
+	if res == nil {
+		return fmt.Errorf("%w: nil execution result for %s", ErrMalformedTVMResult, GetterGetPublicKey)
+	}
+	pubInt, err := res.Int(0)
+	if err != nil {
+		return fmt.Errorf("%w: %s[0]: %v", ErrMalformedTVMResult, GetterGetPublicKey, err)
+	}
+	if pubInt.Sign() <= 0 || pubInt.BitLen() > 256 {
+		return fmt.Errorf("%w: invalid uint256 wallet public key", ErrMalformedTVMResult)
+	}
+
+	var onChainPub [ed25519.PublicKeySize]byte
+	pubInt.FillBytes(onChainPub[:])
+	a.putCachedWalletPubKey(rawKey, onChainPub, now)
+
+	expectedInt := new(big.Int).SetBytes(expectedPubKey)
+	if pubInt.Cmp(expectedInt) != 0 || subtle.ConstantTimeCompare(onChainPub[:], expectedPubKey) != 1 {
+		return ErrWalletPublicKeyMismatch
+	}
+	return nil
+}
+
+func (a *TONContractACL) verifyNFTOwnershipAtBlockCached(
+	ctx context.Context,
+	block *ton.BlockIDExt,
+	itemAddr *address.Address,
+	expectedCollection *address.Address,
+	expectedOwner *address.Address,
+	now time.Time,
+) (*NFTItemData, error) {
+	rawItem := itemAddr.StringRaw()
+	if cached, ok := a.getCachedNFTData(rawItem, now); ok {
+		return checkNFTItemData(cached, expectedCollection, expectedOwner)
+	}
+	res, err := a.client.RunGetMethod(ctx, block, itemAddr, GetterGetNFTData)
+	if err != nil {
+		return nil, fmt.Errorf("run %s on %s: %w", GetterGetNFTData, itemAddr.String(), err)
+	}
+	if res == nil {
+		return nil, fmt.Errorf("%w: nil execution result for %s", ErrMalformedTVMResult, GetterGetNFTData)
+	}
+	data, err := parseNFTDataResult(res)
+	if err != nil {
+		return nil, err
+	}
+	a.putCachedNFTData(rawItem, data, now)
+	return checkNFTItemData(data, expectedCollection, expectedOwner)
+}
+
+func checkNFTItemData(data *NFTItemData, expectedCollection, expectedOwner *address.Address) (*NFTItemData, error) {
+	if !data.Initialized {
+		return data, ErrNFTNotInitialized
+	}
+	if data.Collection == nil || data.Collection.IsAddrNone() || !data.Collection.Equals(expectedCollection) {
+		return data, ErrNFTCollectionMismatch
+	}
+	if data.Owner == nil || data.Owner.IsAddrNone() {
+		return data, ErrNFTOwnerMismatch
+	}
+	if expectedOwner != nil && !expectedOwner.IsAddrNone() && !data.Owner.Equals(expectedOwner) {
+		return data, ErrNFTOwnerMismatch
+	}
+	return data, nil
 }
 
 func (a *TONContractACL) verifyNFTOwnershipAtBlock(
@@ -667,19 +1053,7 @@ func (a *TONContractACL) verifyNFTOwnershipAtBlock(
 	if err != nil {
 		return nil, err
 	}
-	if !data.Initialized {
-		return data, ErrNFTNotInitialized
-	}
-	if data.Collection == nil || data.Collection.IsAddrNone() || !data.Collection.Equals(expectedCollection) {
-		return data, ErrNFTCollectionMismatch
-	}
-	if data.Owner == nil || data.Owner.IsAddrNone() {
-		return data, ErrNFTOwnerMismatch
-	}
-	if expectedOwner != nil && !expectedOwner.IsAddrNone() && !data.Owner.Equals(expectedOwner) {
-		return data, ErrNFTOwnerMismatch
-	}
-	return data, nil
+	return checkNFTItemData(data, expectedCollection, expectedOwner)
 }
 
 func (a *TONContractACL) lookupPeerNFT(id types.ADNLID) (parsedNFTBinding, bool) {
@@ -955,6 +1329,98 @@ func (a *TONContractACL) putCached(id types.ADNLID, dec *types.ACLDecision, now 
 		expiresAt: exp,
 	}
 	a.mu.Unlock()
+}
+
+func (a *TONContractACL) getCachedCert(key certCacheKey, now time.Time) (*types.ACLDecision, bool) {
+	a.mu.RLock()
+	entry, ok := a.certCache[key]
+	a.mu.RUnlock()
+	if !ok || !now.Before(entry.expiresAt) {
+		return nil, false
+	}
+	return cloneDecision(entry.decision), true
+}
+
+func (a *TONContractACL) putCachedCert(key certCacheKey, dec *types.ACLDecision, now time.Time, certExp time.Time) {
+	exp := now.Add(a.cacheTTL)
+	if dec.Allowed {
+		if dec.Peer != nil && !dec.Peer.ExpiresAt.IsZero() && dec.Peer.ExpiresAt.Before(exp) {
+			exp = dec.Peer.ExpiresAt
+		}
+		if !certExp.IsZero() && certExp.Before(exp) {
+			exp = certExp
+		}
+	}
+	a.mu.Lock()
+	if len(a.certCache) >= maxAuxCacheEntries {
+		clear(a.certCache)
+	}
+	a.certCache[key] = aclCacheEntry{
+		decision:  cloneDecision(dec),
+		expiresAt: exp,
+	}
+	a.mu.Unlock()
+}
+
+func (a *TONContractACL) getCachedWalletPubKey(rawAddr string, now time.Time) ([ed25519.PublicKeySize]byte, bool) {
+	a.mu.RLock()
+	entry, ok := a.walletPubKeyCache[rawAddr]
+	a.mu.RUnlock()
+	if !ok || !now.Before(entry.expiresAt) {
+		return [ed25519.PublicKeySize]byte{}, false
+	}
+	return entry.pubKey, true
+}
+
+func (a *TONContractACL) putCachedWalletPubKey(rawAddr string, pub [ed25519.PublicKeySize]byte, now time.Time) {
+	a.mu.Lock()
+	if len(a.walletPubKeyCache) >= maxAuxCacheEntries {
+		clear(a.walletPubKeyCache)
+	}
+	a.walletPubKeyCache[rawAddr] = walletPubKeyCacheEntry{
+		pubKey:    pub,
+		expiresAt: now.Add(a.cacheTTL),
+	}
+	a.mu.Unlock()
+}
+
+func (a *TONContractACL) getCachedNFTData(rawItem string, now time.Time) (*NFTItemData, bool) {
+	a.mu.RLock()
+	entry, ok := a.nftCache[rawItem]
+	a.mu.RUnlock()
+	if !ok || !now.Before(entry.expiresAt) {
+		return nil, false
+	}
+	return cloneNFTItemData(entry.data), true
+}
+
+func (a *TONContractACL) putCachedNFTData(rawItem string, data *NFTItemData, now time.Time) {
+	a.mu.Lock()
+	if len(a.nftCache) >= maxAuxCacheEntries {
+		clear(a.nftCache)
+	}
+	a.nftCache[rawItem] = nftDataCacheEntry{
+		data:      cloneNFTItemData(data),
+		expiresAt: now.Add(a.cacheTTL),
+	}
+	a.mu.Unlock()
+}
+
+func cloneNFTItemData(in *NFTItemData) *NFTItemData {
+	if in == nil {
+		return nil
+	}
+	cp := *in
+	if in.Index != nil {
+		cp.Index = new(big.Int).Set(in.Index)
+	}
+	if in.Collection != nil {
+		cp.Collection = in.Collection.Copy()
+	}
+	if in.Owner != nil {
+		cp.Owner = in.Owner.Copy()
+	}
+	return &cp
 }
 
 func (a *TONContractACL) now() time.Time {
