@@ -390,3 +390,25 @@ func (d *staticDiscovery) Lookup(_ context.Context, _ [32]byte, id types.ADNLID)
 func (d *staticDiscovery) DiscoverPeers(_ context.Context, _ [32]byte) ([]*types.EndpointAnnouncement, error) {
 	return nil, nil
 }
+
+func TestSOCKS5RejectsPortZero(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dns := newMockDNS()
+	var id types.ADNLID
+	id[0] = 0x42
+	dns.Register("gpu-1.myteam.ton", id, netip.MustParseAddr("10.69.1.5"))
+
+	srv := NewSOCKS5Server("127.0.0.1:0", dns, &mockDialer{})
+	if err := srv.Start(ctx); err != nil {
+		t.Fatalf("start socks5: %v", err)
+	}
+	defer srv.Close()
+
+	conn, rep := socks5ConnectDomain(t, srv.Addr(), "gpu-1.myteam.ton", 0)
+	defer conn.Close()
+	if rep != repConnectionRefused {
+		t.Fatalf("expected repConnectionRefused (0x05) for port 0, got 0x%02x", rep)
+	}
+}

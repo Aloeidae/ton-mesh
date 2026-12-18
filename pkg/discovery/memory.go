@@ -12,12 +12,17 @@ import (
 	"github.com/Aloeidae/ton-mesh/pkg/types"
 )
 
-const dhtPeerKeyPrefix = "ton-mesh:peer:v1:"
+const (
+	dhtPeerKeyPrefix       = "ton-mesh:peer:v1:"
+	defaultMaxPeersPerMesh = 512
+	defaultMaxTotalPeers   = 4096
+)
 
 var (
 	ErrPeerNotFound             = errors.New("peer announcement not found")
 	ErrStaleAnnouncement        = errors.New("announcement timestamp older than existing record")
 	ErrAnnouncementMeshMismatch = errors.New("announcement mesh ID mismatch")
+	ErrDiscoveryCapacity        = errors.New("discovery peer table capacity reached")
 )
 
 func DHTKeyForPeer(meshID [32]byte, id types.ADNLID) []byte {
@@ -38,23 +43,38 @@ func WithMemoryClock(fn func() time.Time) MemoryOption {
 	}
 }
 
+func WithMemoryLimits(perMesh, total int) MemoryOption {
+	return func(m *MemoryDiscovery) {
+		if perMesh > 0 {
+			m.maxPerMesh = perMesh
+		}
+		if total > 0 {
+			m.maxTotal = total
+		}
+	}
+}
+
 type peerKey struct {
 	meshID [32]byte
 	adnlID types.ADNLID
 }
 
 type MemoryDiscovery struct {
-	mu      sync.RWMutex
-	records map[peerKey]*types.EndpointAnnouncement
-	clock   func() time.Time
+	mu         sync.RWMutex
+	records    map[peerKey]*types.EndpointAnnouncement
+	clock      func() time.Time
+	maxPerMesh int
+	maxTotal   int
 }
 
 var _ types.DiscoveryProvider = (*MemoryDiscovery)(nil)
 
 func NewMemoryDiscovery(opts ...MemoryOption) *MemoryDiscovery {
 	m := &MemoryDiscovery{
-		records: make(map[peerKey]*types.EndpointAnnouncement),
-		clock:   time.Now,
+		records:    make(map[peerKey]*types.EndpointAnnouncement),
+		clock:      time.Now,
+		maxPerMesh: defaultMaxPeersPerMesh,
+		maxTotal:   defaultMaxTotalPeers,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -83,9 +103,53 @@ func (m *MemoryDiscovery) Announce(ctx context.Context, rec *types.EndpointAnnou
 		if cp.Timestamp < existing.Timestamp {
 			return ErrStaleAnnouncement
 		}
+		m.records[k] = cp
+		return nil
 	}
+
+	pruned := false
+	if len(m.records) >= m.maxTotal {
+		m.pruneLocked(now)
+		pruned = true
+		if len(m.records) >= m.maxTotal {
+			return ErrDiscoveryCapacity
+		}
+	}
+
+	meshCount := m.countMeshLocked(rec.MeshID, now)
+	if meshCount >= m.maxPerMesh {
+		if !pruned {
+			m.pruneLocked(now)
+			meshCount = m.countMeshLocked(rec.MeshID, now)
+		}
+		if meshCount >= m.maxPerMesh {
+			return ErrDiscoveryCapacity
+		}
+	}
+
 	m.records[k] = cp
 	return nil
+}
+
+func (m *MemoryDiscovery) pruneLocked(now time.Time) int {
+	removed := 0
+	for k, rec := range m.records {
+		if rec.IsExpired(now) {
+			delete(m.records, k)
+			removed++
+		}
+	}
+	return removed
+}
+
+func (m *MemoryDiscovery) countMeshLocked(meshID [32]byte, now time.Time) int {
+	count := 0
+	for k, rec := range m.records {
+		if k.meshID == meshID && !rec.IsExpired(now) {
+			count++
+		}
+	}
+	return count
 }
 
 func (m *MemoryDiscovery) Lookup(ctx context.Context, meshID [32]byte, id types.ADNLID) (*types.EndpointAnnouncement, error) {

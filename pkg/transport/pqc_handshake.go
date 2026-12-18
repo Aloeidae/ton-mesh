@@ -193,7 +193,7 @@ func ClientHandshakePQCWithCert(
 
 	peerInfo, err := checkACLWithCert(ctx, acl, remoteID, remoteCert)
 	if err != nil {
-		writeReject(conn, err.Error())
+		writeReject(conn, "unauthorized")
 		return nil, err
 	}
 
@@ -223,6 +223,8 @@ func ClientHandshakePQCWithCert(
 	if err != nil {
 		return nil, err
 	}
+	defer clear(txKey)
+	defer clear(rxKey)
 	encConn, err := NewEncryptedConn(conn, txKey, rxKey)
 	if err != nil {
 		return nil, err
@@ -310,7 +312,7 @@ func ServerHandshakePQCWithCert(
 	remoteID := DeriveADNLID(remotePub)
 	peerInfo, err := checkACLWithCert(ctx, acl, remoteID, remoteCert)
 	if err != nil {
-		writeReject(conn, err.Error())
+		writeReject(conn, "unauthorized")
 		return nil, err
 	}
 
@@ -392,6 +394,8 @@ func ServerHandshakePQCWithCert(
 	if err != nil {
 		return nil, err
 	}
+	defer clear(txKey)
+	defer clear(rxKey)
 	encConn, err := NewEncryptedConn(conn, txKey, rxKey)
 	if err != nil {
 		return nil, err

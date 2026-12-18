@@ -124,6 +124,7 @@ func deriveSessionKeys(sharedSecret, initHello, respHello, respSig, initSig []by
 
 	r := hkdf.New(sha256.New, sharedSecret, transcriptHash, []byte("ton-mesh-aead-keys-v1"))
 	var keyMat [64]byte
+	defer clear(keyMat[:])
 	if _, err := io.ReadFull(r, keyMat[:]); err != nil {
 		return nil, nil, fmt.Errorf("transport: derive session keys: %w", err)
 	}
@@ -368,7 +369,7 @@ func ClientHandshakeWithCert(
 
 	peerInfo, err := checkACLWithCert(ctx, acl, remoteID, remoteCert)
 	if err != nil {
-		writeReject(conn, err.Error())
+		writeReject(conn, "unauthorized")
 		return nil, err
 	}
 
@@ -391,6 +392,8 @@ func ClientHandshakeWithCert(
 	if err != nil {
 		return nil, err
 	}
+	defer clear(txKey)
+	defer clear(rxKey)
 	encConn, err := NewEncryptedConn(conn, txKey, rxKey)
 	if err != nil {
 		return nil, err
@@ -479,7 +482,7 @@ func ServerHandshakeWithCert(
 
 	peerInfo, err := checkACLWithCert(ctx, acl, remoteID, remoteCert)
 	if err != nil {
-		writeReject(conn, err.Error())
+		writeReject(conn, "unauthorized")
 		return nil, err
 	}
 
@@ -554,6 +557,8 @@ func ServerHandshakeWithCert(
 	if err != nil {
 		return nil, err
 	}
+	defer clear(txKey)
+	defer clear(rxKey)
 	encConn, err := NewEncryptedConn(conn, txKey, rxKey)
 	if err != nil {
 		return nil, err

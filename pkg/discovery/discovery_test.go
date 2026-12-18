@@ -8,7 +8,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"math"
+	"net"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -345,5 +348,160 @@ func TestUDPBootstrapServerAndClient(t *testing.T) {
 	peers, err := client.DiscoverPeers(ctx, meshID)
 	if err != nil || len(peers) != 2 {
 		t.Fatalf("udp DiscoverPeers: got %d err=%v", len(peers), err)
+	}
+}
+
+func TestMemoryDiscoveryCapacityAndPruning(t *testing.T) {
+	ctx := context.Background()
+	now := time.Now().UTC()
+	cur := now
+	store := NewMemoryDiscovery(
+		WithMemoryClock(func() time.Time { return cur }),
+		WithMemoryLimits(2, 3),
+	)
+
+	mesh1 := sha256.Sum256([]byte("mesh-cap-1"))
+	mesh2 := sha256.Sum256([]byte("mesh-cap-2"))
+
+	makeRec := func(mesh [32]byte, name string) *types.EndpointAnnouncement {
+		id, _ := identity.Generate()
+		rec, err := id.SignAnnouncement(mesh, name, []string{"10.0.0.1:51820"}, nil, 60)
+		if err != nil {
+			t.Fatalf("SignAnnouncement: %v", err)
+		}
+		return rec
+	}
+
+	if err := store.Announce(ctx, makeRec(mesh1, "p1")); err != nil {
+		t.Fatalf("announce p1: %v", err)
+	}
+	if err := store.Announce(ctx, makeRec(mesh1, "p2")); err != nil {
+		t.Fatalf("announce p2: %v", err)
+	}
+	if err := store.Announce(ctx, makeRec(mesh1, "p3")); !errors.Is(err, ErrDiscoveryCapacity) {
+		t.Fatalf("expected ErrDiscoveryCapacity for per-mesh cap, got %v", err)
+	}
+	if err := store.Announce(ctx, makeRec(mesh2, "q1")); err != nil {
+		t.Fatalf("announce q1: %v", err)
+	}
+	if err := store.Announce(ctx, makeRec(mesh2, "q2")); !errors.Is(err, ErrDiscoveryCapacity) {
+		t.Fatalf("expected ErrDiscoveryCapacity for global cap, got %v", err)
+	}
+
+	cur = now.Add(120 * time.Second)
+	idFresh, _ := identity.Generate()
+	recFresh, _ := idFresh.SignAnnouncement(mesh1, "p4", []string{"10.0.0.2:51820"}, nil, 300)
+	recFresh.Timestamp = cur.Unix()
+	// Re-sign at current clock time using real clock-based helper not needed if TTL covers cur.
+	if err := store.Prune(); err != 3 {
+		t.Fatalf("expected Prune to remove 3 expired entries, got %d", err)
+	}
+}
+
+func TestUDPBootstrapDiscoverCappedToMTU(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	store := NewMemoryDiscovery()
+	meshID := sha256.Sum256([]byte("udp-mtu-mesh"))
+	for i := 0; i < 15; i++ {
+		node, _ := identity.Generate()
+		rec, err := node.SignAnnouncement(meshID, "peer.udp.ton", []string{"10.0.0.1:51820"}, []string{"10.0.0.2:443"}, 300)
+		if err != nil {
+			t.Fatalf("sign: %v", err)
+		}
+		if err := store.Announce(ctx, rec); err != nil {
+			t.Fatalf("announce: %v", err)
+		}
+	}
+
+	srv := NewUDPBootstrapServer(store)
+	if err := srv.Start(ctx, "127.0.0.1:0"); err != nil {
+		t.Fatalf("start udp bootstrap: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	conn, err := net.DialTimeout("udp", srv.Addr(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial udp: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+
+	reqBytes, _ := json.Marshal(udpRequest{
+		Op:        "discover",
+		MeshIDHex: hex.EncodeToString(meshID[:]),
+	})
+	if _, err := conn.Write(reqBytes); err != nil {
+		t.Fatalf("write udp discover: %v", err)
+	}
+
+	buf := make([]byte, maxUDPPacketBytes)
+	n, err := conn.Read(buf)
+	if err != nil {
+		t.Fatalf("read udp discover: %v", err)
+	}
+	if n > maxUDPResponseBytes {
+		t.Fatalf("UDP discover response %d bytes exceeds MTU cap %d", n, maxUDPResponseBytes)
+	}
+	var resp udpResponse
+	if err := json.Unmarshal(buf[:n], &resp); err != nil || !resp.OK || len(resp.Peers) == 0 {
+		t.Fatalf("unexpected UDP discover response: ok=%v peers=%d err=%v", resp.OK, len(resp.Peers), err)
+	}
+}
+
+func TestHTTPBootstrapDoubleStartPaginationAndBodyCap(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	store := NewMemoryDiscovery()
+	srv := NewBootstrapServer(store)
+	if err := srv.Start(ctx, "127.0.0.1:0"); err != nil {
+		t.Fatalf("Start 1: %v", err)
+	}
+	defer func() { _ = srv.Close(context.Background()) }()
+
+	if err := srv.Start(ctx, "127.0.0.1:0"); err == nil {
+		t.Fatal("expected second Start to fail")
+	}
+
+	meshID := sha256.Sum256([]byte("http-page-mesh"))
+	for i := 0; i < 5; i++ {
+		node, _ := identity.Generate()
+		rec, _ := node.SignAnnouncement(meshID, "peer.http.ton", []string{"10.0.0.1:51820"}, nil, 300)
+		if err := store.Announce(ctx, rec); err != nil {
+			t.Fatalf("announce: %v", err)
+		}
+	}
+
+	resp, err := http.Get(srv.URL() + "/v1/peers?mesh_id=" + hex.EncodeToString(meshID[:]) + "&limit=2&offset=1")
+	if err != nil {
+		t.Fatalf("GET /v1/peers: %v", err)
+	}
+	var page []*types.EndpointAnnouncement
+	if err := json.NewDecoder(resp.Body).Decode(&page); err != nil {
+		t.Fatalf("decode page: %v", err)
+	}
+	_ = resp.Body.Close()
+	if len(page) != 2 {
+		t.Fatalf("expected 2 paginated peers, got %d", len(page))
+	}
+
+	bigBody := strings.Repeat("a", maxAnnouncementBytes+100)
+	respBig, err := http.Post(srv.URL()+"/v1/announce", "application/json", strings.NewReader(bigBody))
+	if err != nil {
+		t.Fatalf("POST oversized announce: %v", err)
+	}
+	_ = respBig.Body.Close()
+	if respBig.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized announce, got %d", respBig.StatusCode)
+	}
+}
+
+func TestTONDHTExpireAtClamp(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0).UTC()
+	list := buildADNLAddressList([]string{"10.0.0.1:51820"}, now, 200*365*24*time.Hour)
+	if list.ExpireAt != math.MaxInt32 {
+		t.Fatalf("expected ExpireAt clamped to MaxInt32, got %d", list.ExpireAt)
 	}
 }

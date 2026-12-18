@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"net/netip"
 	"sort"
@@ -20,6 +21,8 @@ import (
 	"github.com/xssnick/tonutils-go/adnl/dht"
 	"github.com/xssnick/tonutils-go/adnl/keys"
 )
+
+const defaultMaxKnownPeers = 4096
 
 var (
 	ErrMissingDHTBackend = errors.New("missing TON DHT backend")
@@ -73,9 +76,12 @@ func NewTONDHTDiscovery(cfg TONDHTConfig) (*TONDHTDiscovery, error) {
 		ownerCopy = ed25519.NewKeyFromSeed(cfg.OwnerKey)
 	}
 
-	known := make(map[types.ADNLID]struct{}, len(cfg.KnownPeers))
+	known := make(map[types.ADNLID]struct{}, min(len(cfg.KnownPeers), defaultMaxKnownPeers))
 	for _, id := range cfg.KnownPeers {
 		if !id.IsZero() {
+			if _, exists := known[id]; !exists && len(known) >= defaultMaxKnownPeers {
+				break
+			}
 			known[id] = struct{}{}
 		}
 	}
@@ -137,6 +143,10 @@ func (d *TONDHTDiscovery) TrackPeer(id types.ADNLID) {
 		return
 	}
 	d.mu.Lock()
+	if _, exists := d.knownPeers[id]; !exists && len(d.knownPeers) >= defaultMaxKnownPeers {
+		d.mu.Unlock()
+		return
+	}
 	d.knownPeers[id] = struct{}{}
 	d.mu.Unlock()
 }
@@ -148,9 +158,12 @@ func (d *TONDHTDiscovery) UntrackPeer(id types.ADNLID) {
 }
 
 func (d *TONDHTDiscovery) SetKnownPeers(ids []types.ADNLID) {
-	next := make(map[types.ADNLID]struct{}, len(ids))
+	next := make(map[types.ADNLID]struct{}, min(len(ids), defaultMaxKnownPeers))
 	for _, id := range ids {
 		if !id.IsZero() {
+			if _, exists := next[id]; !exists && len(next) >= defaultMaxKnownPeers {
+				break
+			}
 			next[id] = struct{}{}
 		}
 	}
@@ -266,11 +279,12 @@ func (d *TONDHTDiscovery) DiscoverPeers(ctx context.Context, meshID [32]byte) ([
 	sem := make(chan struct{}, 8)
 
 	for _, id := range ids {
-		if ctx.Err() != nil {
-			break
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			goto wait
 		}
 		wg.Add(1)
-		sem <- struct{}{}
 		go func(peerID types.ADNLID) {
 			defer wg.Done()
 			defer func() { <-sem }()
@@ -284,6 +298,7 @@ func (d *TONDHTDiscovery) DiscoverPeers(ctx context.Context, meshID [32]byte) ([
 			mu.Unlock()
 		}(id)
 	}
+wait:
 	wg.Wait()
 
 	sort.Slice(out, func(i, j int) bool {
@@ -316,12 +331,26 @@ func buildADNLAddressList(endpoints []string, now time.Time, ttl time.Duration) 
 			Port: int32(ap.Port()),
 		})
 	}
-	ts := int32(now.Unix())
+	ts := clampUnixInt32(now.Unix())
+	if ttl < 0 {
+		ttl = 0
+	}
+	expireAt := clampUnixInt32(now.Add(ttl).Unix())
 	return adnladdr.List{
 		Addresses:  addrs,
 		Version:    ts,
 		ReinitDate: ts,
 		Priority:   0,
-		ExpireAt:   int32(now.Add(ttl).Unix()),
+		ExpireAt:   expireAt,
 	}
+}
+
+func clampUnixInt32(sec int64) int32 {
+	if sec < 0 {
+		return 0
+	}
+	if sec > math.MaxInt32 {
+		return math.MaxInt32
+	}
+	return int32(sec)
 }

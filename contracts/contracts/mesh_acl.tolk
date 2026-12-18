@@ -15,6 +15,7 @@ const ERR_UNAUTHORIZED = 401;
 const ERR_PEER_REVOKED = 403;
 const ERR_PEER_NOT_FOUND = 404;
 const ERR_UNKNOWN_OP = 0xFFFF;
+const MIN_STORAGE_RESERVE = ton("0.05");
 
 struct PeerRecord {
     pubkey: uint256
@@ -77,13 +78,18 @@ struct (0x10000006) TransferOwnership {
     newOwner: address
 }
 
+struct (0x10000007) Withdraw {
+    queryId: uint64
+}
+
 type AllowedMessage =
     | AddPeer
     | RevokePeer
     | RemovePeer
     | UpdatePeerRoles
     | SetMode
-    | TransferOwnership;
+    | TransferOwnership
+    | Withdraw;
 
 contract MeshACL {
     storage: Storage
@@ -170,6 +176,18 @@ fun onInternalMessage(in: InMessage) {
 
             st.owner = msg.newOwner;
             st.save();
+        }
+        Withdraw => {
+            val st = lazy Storage.load();
+            assert (in.senderAddress == st.owner) throw ERR_UNAUTHORIZED;
+
+            reserveToncoinsOnBalance(MIN_STORAGE_RESERVE, RESERVE_MODE_EXACT_AMOUNT);
+            val res = createMessage({
+                bounce: BounceMode.NoBounce,
+                dest: st.owner,
+                value: 0,
+            });
+            res.send(SEND_MODE_CARRY_ALL_BALANCE | SEND_MODE_IGNORE_ERRORS);
         }
         else => {
             throw ERR_UNKNOWN_OP;

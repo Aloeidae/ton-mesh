@@ -481,3 +481,136 @@ func TestLoginServerHardeningAndStateInitPubKeyExtraction(t *testing.T) {
 		t.Fatalf("expected wallet_state_init preserved in DeviceCert")
 	}
 }
+
+func TestTonProofV2DomainValidationIssuedAtBindingAndCanonicalDigest(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+
+	walletAddr := makeAddr(0x61)
+	meshAddr := makeAddr(0x62)
+	nftAddr := makeAddr(0x63)
+	deviceID := makeADNL(0x64)
+
+	evilCert, err := SignTonProofV2DeviceCert(priv, walletAddr, meshAddr, deviceID, nftAddr, "evil.com", now.Unix(), now.Add(time.Hour).Unix())
+	if err != nil {
+		t.Fatalf("SignTonProofV2DeviceCert evil: %v", err)
+	}
+	if err := evilCert.VerifyCrypto(now, meshAddr, deviceID); !errors.Is(err, ErrCertInvalidDomain) {
+		t.Fatalf("expected ErrCertInvalidDomain for evil.com, got %v", err)
+	}
+	if err := evilCert.VerifyCryptoForDomain(now, meshAddr, deviceID, "evil.com"); err != nil {
+		t.Fatalf("expected explicit allowlist to accept evil.com, got %v", err)
+	}
+
+	validCert, err := SignTonProofV2DeviceCert(priv, walletAddr, meshAddr, deviceID, nftAddr, "ton-mesh.local", now.Unix(), now.Add(time.Hour).Unix())
+	if err != nil {
+		t.Fatalf("SignTonProofV2DeviceCert valid: %v", err)
+	}
+	if err := validCert.VerifyCrypto(now, meshAddr, deviceID); err != nil {
+		t.Fatalf("expected default allowlist to accept ton-mesh.local, got %v", err)
+	}
+
+	skewedIssuedAt := *validCert
+	skewedIssuedAt.IssuedAt = validCert.Timestamp - 60
+	if err := skewedIssuedAt.VerifyCrypto(now, meshAddr, deviceID); !errors.Is(err, ErrCertInvalidTimeRange) {
+		t.Fatalf("expected ErrCertInvalidTimeRange when IssuedAt != Timestamp, got %v", err)
+	}
+
+	// Canonical Digest must ignore unsigned WalletStateInit and formatting differences.
+	baseDigest := validCert.Digest()
+	reformatted := *validCert
+	reformatted.WalletStateInit = "unsigned-junk-state-init"
+	_, parsedMesh, _ := CanonicalTONAddress(meshAddr)
+	reformatted.MeshContract = parsedMesh.StringRaw()
+	reformatted.WalletPubKey = "0x" + validCert.WalletPubKey
+	if reformatted.Digest() != baseDigest {
+		t.Fatalf("expected canonical Digest() to match across formatting and unsigned WalletStateInit")
+	}
+}
+
+func TestLoginServerCSPAndStateInitMismatchRejected(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	walletPub, walletPriv, _ := ed25519.GenerateKey(rand.Reader)
+	otherPub, _, _ := ed25519.GenerateKey(rand.Reader)
+	v4Addr, v4StateInit := makeWalletStateInitB64(t, walletPub, wallet.V4R2, wallet.DefaultSubwallet)
+	meshAddr := makeAddr(0x71)
+	nftAddr := makeAddr(0x72)
+	deviceID := makeADNL(0x73)
+
+	srv, err := NewLoginServer(LoginServerConfig{
+		ListenAddr:     "127.0.0.1:0",
+		MeshContract:   meshAddr,
+		DeviceADNLID:   deviceID,
+		NFTItemAddress: nftAddr,
+		TTL:            24 * time.Hour,
+		Clock:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewLoginServer: %v", err)
+	}
+	if err := srv.Start(ctx); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	resp, err := http.Get(srv.URL() + "/")
+	if err != nil {
+		t.Fatalf("GET /: %v", err)
+	}
+	_ = resp.Body.Close()
+	if csp := resp.Header.Get("Content-Security-Policy"); csp == "" {
+		t.Fatalf("expected Content-Security-Policy header on GET /")
+	}
+
+	ch := srv.Challenge()
+	signedCert, err := SignTonProofV2DeviceCert(walletPriv, v4Addr.String(), meshAddr, deviceID, nftAddr, srv.Addr(), now.Unix(), ch.ExpiresAt)
+	if err != nil {
+		t.Fatalf("SignTonProofV2DeviceCert: %v", err)
+	}
+
+	// Reject corrupted state_init even when WalletPubKey is provided.
+	badSIBody, _ := json.Marshal(loginCompleteRequest{
+		WalletAddress:   v4Addr.String(),
+		WalletPubKey:    hex.EncodeToString(walletPub),
+		WalletStateInit: "not-valid-boc!!!",
+		Domain:          signedCert.Domain,
+		Timestamp:       signedCert.Timestamp,
+		Payload:         signedCert.Payload,
+		Signature:       signedCert.Signature,
+		CSRFToken:       ch.CSRFToken,
+	})
+	badSIResp, err := http.Post(srv.URL()+"/api/complete", "application/json", bytes.NewReader(badSIBody))
+	if err != nil {
+		t.Fatalf("POST bad state_init: %v", err)
+	}
+	_ = badSIResp.Body.Close()
+	if badSIResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on invalid state_init with pubkey present, got %d", badSIResp.StatusCode)
+	}
+
+	// Reject mismatched WalletPubKey vs valid WalletStateInit.
+	mismatchBody, _ := json.Marshal(loginCompleteRequest{
+		WalletAddress:   v4Addr.String(),
+		WalletPubKey:    hex.EncodeToString(otherPub),
+		WalletStateInit: v4StateInit,
+		Domain:          signedCert.Domain,
+		Timestamp:       signedCert.Timestamp,
+		Payload:         signedCert.Payload,
+		Signature:       signedCert.Signature,
+		CSRFToken:       ch.CSRFToken,
+	})
+	mismatchResp, err := http.Post(srv.URL()+"/api/complete", "application/json", bytes.NewReader(mismatchBody))
+	if err != nil {
+		t.Fatalf("POST mismatched pubkey: %v", err)
+	}
+	_ = mismatchResp.Body.Close()
+	if mismatchResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 on pubkey/state_init mismatch, got %d", mismatchResp.StatusCode)
+	}
+}

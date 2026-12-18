@@ -224,6 +224,7 @@ func (s *LoginServer) handleIndex(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Content-Security-Policy", "default-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline' https://unpkg.com https://cdn.jsdelivr.net; connect-src 'self' https: wss:; img-src 'self' data: https:")
 	_, _ = w.Write(loginPageHTML)
 }
 
@@ -307,13 +308,19 @@ func (s *LoginServer) handleComplete(w http.ResponseWriter, r *http.Request) {
 
 	walletPubHex := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(req.WalletPubKey)), "0x")
 	walletStateInit := strings.TrimSpace(req.WalletStateInit)
-	if walletPubHex == "" && walletStateInit != "" {
+	if walletStateInit != "" {
 		extractedPub, _, err := VerifyWalletStateInit(parsedWallet, walletStateInit)
 		if err != nil {
-			writeLoginJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": fmt.Sprintf("extract wallet public key from state_init: %v", err)})
+			writeLoginJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": fmt.Sprintf("verify wallet state_init: %v", err)})
 			return
 		}
-		walletPubHex = hex.EncodeToString(extractedPub)
+		extractedHex := hex.EncodeToString(extractedPub)
+		if walletPubHex == "" {
+			walletPubHex = extractedHex
+		} else if subtle.ConstantTimeCompare([]byte(walletPubHex), []byte(extractedHex)) != 1 {
+			writeLoginJSON(w, http.StatusBadRequest, map[string]any{"ok": false, "error": "wallet_pubkey does not match wallet_state_init"})
+			return
+		}
 	}
 
 	cert := &DeviceCert{

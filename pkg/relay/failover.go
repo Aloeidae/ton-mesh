@@ -95,6 +95,7 @@ type RelayPool struct {
 	activeClient  *Client
 	activeGen     uint64
 	failoverCount uint64
+	starting      bool
 	started       bool
 	closed        bool
 	cancel        context.CancelFunc
@@ -221,7 +222,7 @@ func (p *RelayPool) Started() bool {
 
 func (p *RelayPool) Start(ctx context.Context) error {
 	p.mu.Lock()
-	if p.started {
+	if p.started || p.starting {
 		p.mu.Unlock()
 		return errors.New("relay: pool already started")
 	}
@@ -231,14 +232,20 @@ func (p *RelayPool) Start(ctx context.Context) error {
 	}
 	poolCtx, cancel := context.WithCancel(ctx)
 	p.cancel = cancel
+	p.starting = true
 	p.mu.Unlock()
 
 	if err := p.connectFirstAvailable(poolCtx, -1); err != nil {
 		cancel()
+		p.mu.Lock()
+		p.starting = false
+		p.cancel = nil
+		p.mu.Unlock()
 		return err
 	}
 
 	p.mu.Lock()
+	p.starting = false
 	if p.closed {
 		p.mu.Unlock()
 		cancel()

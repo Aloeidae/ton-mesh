@@ -206,3 +206,57 @@ func TestNodeQUICTransportPingStreamPQCAndACL(t *testing.T) {
 		t.Fatalf("expected unauthorized intruder rejected over QUIC")
 	}
 }
+
+func TestQUICStreamConnConcurrentDeadlineAndClose(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	_, srvPriv, _ := ed25519.GenerateKey(rand.Reader)
+	_, cliPriv, _ := ed25519.GenerateKey(rand.Reader)
+
+	ln, err := ListenQUIC("127.0.0.1:0", srvPriv)
+	if err != nil {
+		t.Fatalf("ListenQUIC: %v", err)
+	}
+	defer ln.Close(ctx)
+
+	srvDone := make(chan error, 1)
+	go func() {
+		sConn, _, err := ln.AcceptStream(ctx)
+		if err != nil {
+			srvDone <- err
+			return
+		}
+		var initByte [1]byte
+		if _, err := io.ReadFull(sConn, initByte[:]); err != nil {
+			_ = sConn.Close()
+			srvDone <- err
+			return
+		}
+		go func() {
+			time.Sleep(50 * time.Millisecond)
+			_ = sConn.SetReadDeadline(time.Now())
+		}()
+		buf := make([]byte, 16)
+		_, readErr := sConn.Read(buf)
+		_ = sConn.Close()
+		srvDone <- readErr
+	}()
+
+	cConn, err := DialQUIC(ctx, ln.Addr(), cliPriv)
+	if err != nil {
+		t.Fatalf("DialQUIC: %v", err)
+	}
+	defer cConn.Close()
+	if _, err := cConn.Write([]byte{0x01}); err != nil {
+		t.Fatalf("Write init byte: %v", err)
+	}
+
+	start := time.Now()
+	if err := <-srvDone; err == nil {
+		t.Fatalf("expected blocked QUIC Read to unblock on concurrent SetReadDeadline")
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("QUIC Read took too long to unblock: %v", time.Since(start))
+	}
+}

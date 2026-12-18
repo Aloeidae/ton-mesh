@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -22,16 +23,23 @@ import (
 
 const (
 	maxBootstrapBodyBytes = 64 * 1024
+	maxAnnouncementBytes  = 8 * 1024
+	maxPeersResponseBytes = 256 * 1024
+	defaultPeersPageLimit = 100
+	maxPeersPageLimit     = 256
 	maxUDPPacketBytes     = 64 * 1024
+	maxUDPResponseBytes   = 1200
+	defaultUDPWorkers     = 32
 )
 
 type BootstrapServer struct {
 	store *MemoryDiscovery
 	mux   *http.ServeMux
 
-	mu     sync.Mutex
-	server *http.Server
-	ln     net.Listener
+	mu      sync.Mutex
+	started bool
+	server  *http.Server
+	ln      net.Listener
 }
 
 func NewBootstrapServer(store *MemoryDiscovery) *BootstrapServer {
@@ -58,17 +66,26 @@ func (s *BootstrapServer) Handler() http.Handler {
 }
 
 func (s *BootstrapServer) Start(ctx context.Context, listenAddr string) error {
+	s.mu.Lock()
+	if s.started {
+		s.mu.Unlock()
+		return errors.New("bootstrap server already started")
+	}
 	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
+		s.mu.Unlock()
 		return fmt.Errorf("listen bootstrap tcp %q: %w", listenAddr, err)
 	}
 
 	srv := &http.Server{
 		Handler:           s.mux,
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
-	s.mu.Lock()
+	s.started = true
 	s.ln = ln
 	s.server = srv
 	s.mu.Unlock()
@@ -77,7 +94,7 @@ func (s *BootstrapServer) Start(ctx context.Context, listenAddr string) error {
 		<-ctx.Done()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
-		_ = srv.Shutdown(shutCtx)
+		_ = s.Close(shutCtx)
 	}()
 
 	go func() {
@@ -109,6 +126,7 @@ func (s *BootstrapServer) Close(ctx context.Context) error {
 	srv := s.server
 	s.server = nil
 	s.ln = nil
+	s.started = false
 	s.mu.Unlock()
 
 	if srv == nil {
@@ -127,9 +145,13 @@ func (s *BootstrapServer) handleAnnounce(w http.ResponseWriter, r *http.Request)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, maxBootstrapBodyBytes))
+	body, err := io.ReadAll(io.LimitReader(r.Body, maxAnnouncementBytes+1))
 	if err != nil {
 		http.Error(w, "read body failed", http.StatusBadRequest)
+		return
+	}
+	if len(body) > maxAnnouncementBytes {
+		http.Error(w, "announcement too large", http.StatusRequestEntityTooLarge)
 		return
 	}
 	var rec types.EndpointAnnouncement
@@ -176,20 +198,66 @@ func (s *BootstrapServer) handlePeers(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	meshID, err := parseMeshIDHex(r.URL.Query().Get("mesh_id"))
+	q := r.URL.Query()
+	meshID, err := parseMeshIDHex(q.Get("mesh_id"))
 	if err != nil {
 		http.Error(w, "invalid mesh_id: "+err.Error(), http.StatusBadRequest)
 		return
 	}
+
+	offset := 0
+	if rawOffset := strings.TrimSpace(q.Get("offset")); rawOffset != "" {
+		v, err := strconv.Atoi(rawOffset)
+		if err != nil || v < 0 {
+			http.Error(w, "invalid offset", http.StatusBadRequest)
+			return
+		}
+		offset = v
+	}
+
+	limit := defaultPeersPageLimit
+	if rawLimit := strings.TrimSpace(q.Get("limit")); rawLimit != "" {
+		v, err := strconv.Atoi(rawLimit)
+		if err != nil || v <= 0 {
+			http.Error(w, "invalid limit", http.StatusBadRequest)
+			return
+		}
+		if v > maxPeersPageLimit {
+			v = maxPeersPageLimit
+		}
+		limit = v
+	}
+
 	peers, err := s.store.DiscoverPeers(r.Context(), meshID)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	if peers == nil {
-		peers = []*types.EndpointAnnouncement{}
+	if offset >= len(peers) {
+		writeJSON(w, []*types.EndpointAnnouncement{})
+		return
 	}
-	writeJSON(w, peers)
+	end := offset + limit
+	if end > len(peers) {
+		end = len(peers)
+	}
+	page := peers[offset:end]
+
+	out, err := json.Marshal(page)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	for len(out) > maxPeersResponseBytes && len(page) > 0 {
+		page = page[:len(page)/2]
+		out, err = json.Marshal(page)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write(out)
 }
 
 type BootstrapClient struct {
@@ -470,18 +538,27 @@ func (u *UDPBootstrapServer) Close() error {
 
 func (u *UDPBootstrapServer) serveLoop(ctx context.Context, conn net.PacketConn) {
 	buf := make([]byte, maxUDPPacketBytes)
+	sem := make(chan struct{}, defaultUDPWorkers)
 	for {
 		n, remoteAddr, err := conn.ReadFrom(buf)
 		if err != nil {
 			return
 		}
 		packet := append([]byte(nil), buf[:n]...)
-		resp := u.handlePacket(ctx, packet)
-		out, err := json.Marshal(resp)
-		if err != nil {
-			continue
+		select {
+		case sem <- struct{}{}:
+			go func(pkt []byte, dst net.Addr) {
+				defer func() { <-sem }()
+				resp := u.handlePacket(ctx, pkt)
+				out, err := json.Marshal(resp)
+				if err != nil || len(out) > maxUDPResponseBytes {
+					return
+				}
+				_, _ = conn.WriteTo(out, dst)
+			}(packet, remoteAddr)
+		default:
+			// Drop packet when verification workers are saturated.
 		}
-		_, _ = conn.WriteTo(out, remoteAddr)
 	}
 }
 
@@ -525,11 +602,24 @@ func (u *UDPBootstrapServer) handlePacket(ctx context.Context, data []byte) udpR
 		if err != nil {
 			return udpResponse{Error: err.Error()}
 		}
-		return udpResponse{OK: true, Peers: peers}
+		return fitUDPDiscoverResponse(peers)
 
 	default:
 		return udpResponse{Error: "unknown op: " + req.Op}
 	}
+}
+
+func fitUDPDiscoverResponse(peers []*types.EndpointAnnouncement) udpResponse {
+	fitted := make([]*types.EndpointAnnouncement, 0, len(peers))
+	for _, p := range peers {
+		candidate := append(fitted, p)
+		b, err := json.Marshal(udpResponse{OK: true, Peers: candidate})
+		if err != nil || len(b) > maxUDPResponseBytes {
+			break
+		}
+		fitted = candidate
+	}
+	return udpResponse{OK: true, Peers: fitted}
 }
 
 type UDPBootstrapClient struct {

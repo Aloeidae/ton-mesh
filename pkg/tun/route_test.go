@@ -26,6 +26,14 @@ func TestInterfaceConfigValidation(t *testing.T) {
 		{"empty name", InterfaceConfig{Name: "", LocalIP: "10.69.1.2"}},
 		{"dash prefix name", InterfaceConfig{Name: "-ton0", LocalIP: "10.69.1.2"}},
 		{"control char name", InterfaceConfig{Name: "ton0\n", LocalIP: "10.69.1.2"}},
+		{"whitespace in name", InterfaceConfig{Name: "ton 0", LocalIP: "10.69.1.2"}},
+		{"trailing space in name", InterfaceConfig{Name: "ton0 ", LocalIP: "10.69.1.2"}},
+		{"equals in name", InterfaceConfig{Name: "ton0=1", LocalIP: "10.69.1.2"}},
+		{"double quote in name", InterfaceConfig{Name: "ton\"0", LocalIP: "10.69.1.2"}},
+		{"single quote in name", InterfaceConfig{Name: "ton'0", LocalIP: "10.69.1.2"}},
+		{"slash in name", InterfaceConfig{Name: "ton/0", LocalIP: "10.69.1.2"}},
+		{"backslash in name", InterfaceConfig{Name: "ton\\0", LocalIP: "10.69.1.2"}},
+		{"dotdot name", InterfaceConfig{Name: "..", LocalIP: "10.69.1.2"}},
 		{"empty ip", InterfaceConfig{Name: "ton0", LocalIP: ""}},
 		{"invalid ip", InterfaceConfig{Name: "ton0", LocalIP: "999.1.2.3"}},
 		{"ipv6 local ip", InterfaceConfig{Name: "ton0", LocalIP: "fd00::1"}},
@@ -101,7 +109,7 @@ func TestConfigureCommandsForCurrentOS(t *testing.T) {
 		}
 		want := []OSCommand{
 			{Name: "netsh", Args: []string{"interface", "ip", "set", "address", "name=ton0", "static", "10.69.4.2", "255.255.0.0"}},
-			{Name: "netsh", Args: []string{"interface", "ipv4", "set", "subinterface", "ton0", "mtu=1420"}},
+			{Name: "netsh", Args: []string{"interface", "ipv4", "set", "subinterface", "interface=ton0", "mtu=1420"}},
 		}
 		if !reflect.DeepEqual(cmds, want) {
 			t.Fatalf("windows commands = %#v, want %#v", cmds, want)

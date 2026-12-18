@@ -23,7 +23,7 @@ services:
     container_name: ton-mesh-bootstrap
     command: ["bootstrap", "--listen", "0.0.0.0:19446"]
     ports:
-      - "19446:19446/tcp"
+      - "127.0.0.1:19446:19446/tcp"
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:19446/healthz >/dev/null 2>&1 || exit 1"]
       interval: 15s

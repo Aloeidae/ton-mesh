@@ -24,6 +24,10 @@ const (
 	defaultHandshakeTimeout  = 10 * time.Second
 	defaultMaxPendingPerPeer = 32
 	defaultMaxTotalPending   = 1024
+	defaultMaxConns          = 4096
+	defaultMaxPeers          = 1024
+	maxSeenRegSigs           = 8192
+	halfCloseTimeout         = 30 * time.Second
 )
 
 type RelayStats struct {
@@ -57,6 +61,7 @@ func (p *registeredPeer) sendIncoming(sourceID types.ADNLID, sessionID uint64) e
 type pendingSession struct {
 	targetID types.ADNLID
 	acceptCh chan net.Conn
+	canceled bool
 }
 
 // Server splices TCP streams between registered peers without inspecting payloads.
@@ -64,20 +69,25 @@ type Server struct {
 	listenAddr        string
 	maxPendingPerPeer int
 	maxTotalPending   int
+	maxConns          int
+	maxPeers          int
+	connSem           chan struct{}
 
-	mu         sync.Mutex
-	acl        types.ACLProvider
-	ln         net.Listener
-	metricsLn  net.Listener
-	metricsSrv *http.Server
-	started    bool
-	startedAt  time.Time
-	closed     bool
-	cancel     context.CancelFunc
-	peers      map[types.ADNLID]*registeredPeer
-	pending    map[uint64]*pendingSession
-	active     map[net.Conn]struct{}
-	wg         sync.WaitGroup
+	mu          sync.Mutex
+	acl         types.ACLProvider
+	ln          net.Listener
+	metricsLn   net.Listener
+	metricsSrv  *http.Server
+	started     bool
+	startedAt   time.Time
+	closed      bool
+	cancel      context.CancelFunc
+	peers       map[types.ADNLID]*registeredPeer
+	pending     map[uint64]*pendingSession
+	active      map[net.Conn]struct{}
+	lastRegTS   map[types.ADNLID]int64
+	seenRegSigs map[[64]byte]int64
+	wg          sync.WaitGroup
 
 	activeSessions atomic.Int64
 	totalSessions  atomic.Uint64
@@ -89,9 +99,14 @@ func NewServer(listenAddr string) *Server {
 		listenAddr:        listenAddr,
 		maxPendingPerPeer: defaultMaxPendingPerPeer,
 		maxTotalPending:   defaultMaxTotalPending,
+		maxConns:          defaultMaxConns,
+		maxPeers:          defaultMaxPeers,
+		connSem:           make(chan struct{}, defaultMaxConns),
 		peers:             make(map[types.ADNLID]*registeredPeer),
 		pending:           make(map[uint64]*pendingSession),
 		active:            make(map[net.Conn]struct{}),
+		lastRegTS:         make(map[types.ADNLID]int64),
+		seenRegSigs:       make(map[[64]byte]int64),
 	}
 }
 
@@ -342,9 +357,16 @@ func (s *Server) acceptLoop(ctx context.Context, ln net.Listener) {
 			}
 			continue
 		}
+		select {
+		case s.connSem <- struct{}{}:
+		default:
+			_ = conn.Close()
+			continue
+		}
 		s.wg.Add(1)
 		go func(c net.Conn) {
 			defer s.wg.Done()
+			defer func() { <-s.connSem }()
 			s.handleConn(ctx, c)
 		}(conn)
 	}
@@ -366,6 +388,7 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	case MsgAccept:
 		s.handleAccept(conn)
 	case MsgPing:
+		_ = conn.SetWriteDeadline(time.Now().Add(defaultWriteTimeout))
 		_, _ = conn.Write([]byte{MsgPong})
 		_ = conn.Close()
 	default:
@@ -419,6 +442,9 @@ func (s *Server) handleRegister(ctx context.Context, conn net.Conn) {
 		return
 	}
 
+	var sigKey [64]byte
+	copy(sigKey[:], sig)
+
 	peer := &registeredPeer{
 		id:   adnlID,
 		conn: conn,
@@ -430,7 +456,28 @@ func (s *Server) handleRegister(ctx context.Context, conn net.Conn) {
 		_ = conn.Close()
 		return
 	}
+	if exp, seen := s.seenRegSigs[sigKey]; seen && now <= exp {
+		s.mu.Unlock()
+		_ = writeErrorMsg(conn, "replayed registration signature")
+		_ = conn.Close()
+		return
+	}
+	if lastTS, ok := s.lastRegTS[adnlID]; ok && timestamp <= lastTS {
+		s.mu.Unlock()
+		_ = writeErrorMsg(conn, "stale or duplicate registration timestamp")
+		_ = conn.Close()
+		return
+	}
 	old := s.peers[adnlID]
+	if old == nil && len(s.peers) >= s.maxPeers {
+		s.mu.Unlock()
+		_ = writeErrorMsg(conn, "relay peer capacity reached")
+		_ = conn.Close()
+		return
+	}
+	s.pruneReplayCacheLocked(now)
+	s.seenRegSigs[sigKey] = now + maxTimestampSkew
+	s.lastRegTS[adnlID] = timestamp
 	s.peers[adnlID] = peer
 	s.mu.Unlock()
 
@@ -439,7 +486,9 @@ func (s *Server) handleRegister(ctx context.Context, conn net.Conn) {
 	}
 
 	peer.writeMu.Lock()
+	_ = conn.SetWriteDeadline(time.Now().Add(defaultWriteTimeout))
 	_, err := conn.Write([]byte{MsgRegisterOK})
+	_ = conn.SetWriteDeadline(time.Time{})
 	peer.writeMu.Unlock()
 	if err != nil {
 		s.removePeer(adnlID, peer)
@@ -464,6 +513,50 @@ func (s *Server) handleRegister(ctx context.Context, conn net.Conn) {
 	}
 }
 
+func (s *Server) pruneReplayCacheLocked(now int64) {
+	if len(s.seenRegSigs) >= maxSeenRegSigs {
+		for k, exp := range s.seenRegSigs {
+			if now > exp {
+				delete(s.seenRegSigs, k)
+			}
+		}
+		for len(s.seenRegSigs) >= maxSeenRegSigs {
+			var oldestKey [64]byte
+			var oldestExp int64
+			first := true
+			for k, exp := range s.seenRegSigs {
+				if first || exp < oldestExp {
+					oldestKey = k
+					oldestExp = exp
+					first = false
+				}
+			}
+			delete(s.seenRegSigs, oldestKey)
+		}
+	}
+	if len(s.lastRegTS) >= maxSeenRegSigs {
+		cutoff := now - maxTimestampSkew
+		for id, ts := range s.lastRegTS {
+			if ts < cutoff {
+				delete(s.lastRegTS, id)
+			}
+		}
+		for len(s.lastRegTS) >= maxSeenRegSigs {
+			var oldestID types.ADNLID
+			var oldestTS int64
+			first := true
+			for id, ts := range s.lastRegTS {
+				if first || ts < oldestTS {
+					oldestID = id
+					oldestTS = ts
+					first = false
+				}
+			}
+			delete(s.lastRegTS, oldestID)
+		}
+	}
+}
+
 func (s *Server) removePeer(id types.ADNLID, peer *registeredPeer) {
 	s.mu.Lock()
 	if cur, ok := s.peers[id]; ok && cur == peer {
@@ -473,8 +566,8 @@ func (s *Server) removePeer(id types.ADNLID, peer *registeredPeer) {
 }
 
 func (s *Server) handleConnect(ctx context.Context, conn net.Conn) {
-	// [32B target_adnl_id][32B source_adnl_id] = 64 bytes
-	var body [64]byte
+	// [32B target_adnl_id][32B source_adnl_id][32B ed25519_pubkey][8B timestamp][64B ed25519_sig] = 168 bytes
+	var body [32 + 32 + 32 + 8 + 64]byte
 	if _, err := io.ReadFull(conn, body[:]); err != nil {
 		_ = conn.Close()
 		return
@@ -484,6 +577,33 @@ func (s *Server) handleConnect(ctx context.Context, conn net.Conn) {
 	var targetID, sourceID types.ADNLID
 	copy(targetID[:], body[0:32])
 	copy(sourceID[:], body[32:64])
+	pub := ed25519.PublicKey(append([]byte(nil), body[64:96]...))
+	timestamp := int64(binary.BigEndian.Uint64(body[96:104]))
+	sig := body[104:168]
+
+	if deriveADNLID(pub) != sourceID {
+		_ = writeErrorMsg(conn, ErrADNLIDMismatch.Error())
+		_ = conn.Close()
+		return
+	}
+
+	now := time.Now().Unix()
+	diff := now - timestamp
+	if diff < 0 {
+		diff = -diff
+	}
+	if diff > maxTimestampSkew {
+		_ = writeErrorMsg(conn, "connect timestamp out of allowed window")
+		_ = conn.Close()
+		return
+	}
+
+	payload := connectSignPayload(targetID, sourceID, pub, timestamp)
+	if !ed25519.Verify(pub, payload, sig) {
+		_ = writeErrorMsg(conn, ErrInvalidConnectSignature.Error())
+		_ = conn.Close()
+		return
+	}
 
 	if !s.checkACL(ctx, sourceID) {
 		_ = writeErrorMsg(conn, "source peer not authorized by relay ACL")
@@ -539,12 +659,22 @@ func (s *Server) handleConnect(ctx context.Context, conn net.Conn) {
 
 	cleanupPending := func() {
 		s.mu.Lock()
+		ps.canceled = true
 		delete(s.pending, sessionID)
 		s.mu.Unlock()
+		select {
+		case tc := <-ps.acceptCh:
+			if tc != nil {
+				_ = tc.Close()
+			}
+		default:
+		}
 	}
 
 	if err := targetPeer.sendIncoming(sourceID, sessionID); err != nil {
 		cleanupPending()
+		s.removePeer(targetID, targetPeer)
+		_ = targetPeer.conn.Close()
 		_ = writeErrorMsg(conn, "failed to notify target peer")
 		_ = conn.Close()
 		return
@@ -567,16 +697,21 @@ func (s *Server) handleConnect(ctx context.Context, conn net.Conn) {
 		return
 	}
 
+	_ = conn.SetWriteDeadline(time.Now().Add(defaultWriteTimeout))
 	if _, err := conn.Write([]byte{MsgBridged}); err != nil {
 		_ = conn.Close()
 		_ = targetConn.Close()
 		return
 	}
+	_ = conn.SetWriteDeadline(time.Time{})
+
+	_ = targetConn.SetWriteDeadline(time.Now().Add(defaultWriteTimeout))
 	if _, err := targetConn.Write([]byte{MsgBridged}); err != nil {
 		_ = conn.Close()
 		_ = targetConn.Close()
 		return
 	}
+	_ = targetConn.SetWriteDeadline(time.Time{})
 
 	s.splice(conn, targetConn)
 }
@@ -597,18 +732,20 @@ func (s *Server) handleAccept(conn net.Conn) {
 	if ok {
 		delete(s.pending, sessionID)
 	}
+	accepted := false
+	if ok && !ps.canceled {
+		select {
+		case ps.acceptCh <- conn:
+			accepted = true
+		default:
+		}
+	}
 	s.mu.Unlock()
 
-	if !ok {
+	if !accepted {
 		_ = writeErrorMsg(conn, ErrSessionNotFound.Error())
 		_ = conn.Close()
 		return
-	}
-
-	select {
-	case ps.acceptCh <- conn:
-	default:
-		_ = conn.Close()
 	}
 }
 
@@ -648,6 +785,7 @@ func (s *Server) splice(a, b net.Conn) {
 		if err == nil {
 			if tcpDst, ok := dst.(*net.TCPConn); ok {
 				_ = tcpDst.CloseWrite()
+				_ = dst.SetReadDeadline(time.Now().Add(halfCloseTimeout))
 				return
 			}
 		}

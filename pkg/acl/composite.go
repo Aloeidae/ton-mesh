@@ -86,6 +86,7 @@ func (c *CompositeACL) evalFirstAllow(ctx context.Context, id types.ADNLID, cert
 	var (
 		firstAllow *types.ACLDecision
 		lastDeny   *types.ACLDecision
+		needsCert  bool
 		errs       []error
 	)
 
@@ -107,25 +108,33 @@ func (c *CompositeACL) evalFirstAllow(ctx context.Context, id types.ADNLID, cert
 				firstAllow = cloneDecision(dec)
 			}
 		} else {
+			if dec.NeedsCert {
+				needsCert = true
+			}
 			lastDeny = cloneDecision(dec)
 		}
 	}
 
-	if firstAllow != nil {
-		return firstAllow, nil
-	}
 	if len(errs) > 0 {
 		return &types.ACLDecision{
 			Allowed:   false,
+			NeedsCert: needsCert,
 			Reason:    "ACL provider error",
 			CheckedAt: now,
 		}, errors.Join(errs...)
 	}
+	if firstAllow != nil {
+		return firstAllow, nil
+	}
 	if lastDeny != nil {
+		if needsCert {
+			lastDeny.NeedsCert = true
+		}
 		return lastDeny, nil
 	}
 	return &types.ACLDecision{
 		Allowed:   false,
+		NeedsCert: needsCert,
 		Reason:    "denied by all ACL providers",
 		CheckedAt: now,
 	}, nil

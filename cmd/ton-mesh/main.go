@@ -1333,7 +1333,7 @@ func reorderFlagsBeforePositional(args []string, boolFlags map[string]bool) []st
 			if boolFlags[name] {
 				continue
 			}
-			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+			if i+1 < len(args) {
 				flags = append(flags, args[i+1])
 				i++
 			}

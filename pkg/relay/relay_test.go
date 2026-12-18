@@ -236,3 +236,140 @@ func TestRelayServerACLGate(t *testing.T) {
 		t.Fatal("expected relay ACL to reject unauthorized registration")
 	}
 }
+
+func TestRelayRegisterReplayRejected(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	srv := NewServer("127.0.0.1:0")
+	if err := srv.Start(ctx); err != nil {
+		t.Fatalf("start relay: %v", err)
+	}
+	defer srv.Close()
+
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("gen key: %v", err)
+	}
+	id := deriveADNLID(pub)
+	ts := time.Now().Unix()
+
+	buildRegFrame := func(timestamp int64) []byte {
+		sig := ed25519.Sign(priv, registerSignPayload(id, pub, timestamp))
+		var frame [1 + 32 + 32 + 8 + 64]byte
+		frame[0] = MsgRegister
+		copy(frame[1:33], id[:])
+		copy(frame[33:65], pub)
+		binary.BigEndian.PutUint64(frame[65:73], uint64(timestamp))
+		copy(frame[73:137], sig)
+		return frame[:]
+	}
+
+	raw := buildRegFrame(ts)
+
+	c1, err := net.DialTimeout("tcp", srv.Addr(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial 1: %v", err)
+	}
+	defer c1.Close()
+	if _, err := c1.Write(raw); err != nil {
+		t.Fatalf("write 1: %v", err)
+	}
+	var resp [1]byte
+	if _, err := io.ReadFull(c1, resp[:]); err != nil || resp[0] != MsgRegisterOK {
+		t.Fatalf("expected MsgRegisterOK on first register, got 0x%02x err=%v", resp[0], err)
+	}
+
+	c2, err := net.DialTimeout("tcp", srv.Addr(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial 2: %v", err)
+	}
+	defer c2.Close()
+	if _, err := c2.Write(raw); err != nil {
+		t.Fatalf("write replay: %v", err)
+	}
+	if _, err := io.ReadFull(c2, resp[:]); err != nil || resp[0] != MsgError {
+		t.Fatalf("expected MsgError on replayed register, got 0x%02x err=%v", resp[0], err)
+	}
+
+	c3, err := net.DialTimeout("tcp", srv.Addr(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial 3: %v", err)
+	}
+	defer c3.Close()
+	if _, err := c3.Write(buildRegFrame(ts - 1)); err != nil {
+		t.Fatalf("write stale ts: %v", err)
+	}
+	if _, err := io.ReadFull(c3, resp[:]); err != nil || resp[0] != MsgError {
+		t.Fatalf("expected MsgError on non-monotonic timestamp, got 0x%02x err=%v", resp[0], err)
+	}
+}
+
+func TestRelayConnectRequiresValidSignature(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	srv := NewServer("127.0.0.1:0")
+	if err := srv.Start(ctx); err != nil {
+		t.Fatalf("start relay: %v", err)
+	}
+	defer srv.Close()
+
+	privB, idB := genTestIdentity(t)
+	clientB := NewClient(srv.Addr(), privB, idB)
+	defer clientB.Close()
+	if err := clientB.Register(ctx); err != nil {
+		t.Fatalf("register B: %v", err)
+	}
+
+	pubA, privA, _ := ed25519.GenerateKey(rand.Reader)
+	idA := deriveADNLID(pubA)
+
+	sendConnect := func(srcID types.ADNLID, pub ed25519.PublicKey, ts int64, sig []byte) (byte, string) {
+		conn, err := net.DialTimeout("tcp", srv.Addr(), 2*time.Second)
+		if err != nil {
+			t.Fatalf("dial connect: %v", err)
+		}
+		defer conn.Close()
+		var frame [1 + 32 + 32 + 32 + 8 + 64]byte
+		frame[0] = MsgConnect
+		copy(frame[1:33], idB[:])
+		copy(frame[33:65], srcID[:])
+		copy(frame[65:97], pub)
+		binary.BigEndian.PutUint64(frame[97:105], uint64(ts))
+		copy(frame[105:169], sig)
+		if _, err := conn.Write(frame[:]); err != nil {
+			t.Fatalf("write connect: %v", err)
+		}
+		var resp [1]byte
+		if _, err := io.ReadFull(conn, resp[:]); err != nil {
+			t.Fatalf("read connect resp: %v", err)
+		}
+		var msg string
+		if resp[0] == MsgError {
+			msg, _ = readErrorMsgBody(conn)
+		}
+		return resp[0], msg
+	}
+
+	now := time.Now().Unix()
+	goodSig := ed25519.Sign(privA, connectSignPayload(idB, idA, pubA, now))
+
+	badSig := append([]byte(nil), goodSig...)
+	badSig[0] ^= 0xff
+	if code, msg := sendConnect(idA, pubA, now, badSig); code != MsgError || !strings.Contains(msg, "invalid connect signature") {
+		t.Fatalf("expected invalid connect signature error, got 0x%02x %q", code, msg)
+	}
+
+	var spoofID types.ADNLID
+	spoofID[0] = 0x99
+	if code, _ := sendConnect(spoofID, pubA, now, goodSig); code != MsgError {
+		t.Fatalf("expected MsgError for mismatched source ADNL ID, got 0x%02x", code)
+	}
+
+	staleTS := now - maxTimestampSkew - 10
+	staleSig := ed25519.Sign(privA, connectSignPayload(idB, idA, pubA, staleTS))
+	if code, _ := sendConnect(idA, pubA, staleTS, staleSig); code != MsgError {
+		t.Fatalf("expected MsgError for stale connect timestamp, got 0x%02x", code)
+	}
+}

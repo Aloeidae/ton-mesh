@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/netip"
 	"os/exec"
+	"runtime"
 	"strings"
 )
 
@@ -48,18 +49,10 @@ func (c InterfaceConfig) Validate() error {
 }
 
 func normalizeInterfaceConfig(cfg InterfaceConfig) (normalizedInterfaceConfig, error) {
-	for _, r := range cfg.Name {
-		if r < 0x20 || r == 0x7f {
-			return normalizedInterfaceConfig{}, fmt.Errorf("tun: interface name %q contains control characters", cfg.Name)
-		}
+	if err := validateInterfaceName(cfg.Name); err != nil {
+		return normalizedInterfaceConfig{}, err
 	}
-	name := strings.TrimSpace(cfg.Name)
-	if name == "" {
-		return normalizedInterfaceConfig{}, errors.New("tun: interface name is required")
-	}
-	if strings.HasPrefix(name, "-") {
-		return normalizedInterfaceConfig{}, fmt.Errorf("tun: interface name %q must not start with '-'", name)
-	}
+	name := cfg.Name
 
 	ipStr := strings.TrimSpace(cfg.LocalIP)
 	ip, err := netip.ParseAddr(ipStr)
@@ -117,7 +110,37 @@ func ConfigureCommands(cfg InterfaceConfig) ([]OSCommand, error) {
 	return platformConfigureCommands(norm)
 }
 
-var runOSCommand = defaultRunOSCommand
+func validateInterfaceName(name string) error {
+	if name == "" {
+		return errors.New("tun: interface name is required")
+	}
+	if strings.HasPrefix(name, "-") {
+		return fmt.Errorf("tun: interface name %q must not start with '-'", name)
+	}
+	if name == "." || name == ".." {
+		return fmt.Errorf("tun: interface name %q is invalid", name)
+	}
+	maxLen := 15
+	if runtime.GOOS == "windows" {
+		maxLen = 64
+	}
+	if len(name) > maxLen {
+		return fmt.Errorf("tun: interface name %q exceeds %d characters", name, maxLen)
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if !isAlphaNum && c != '_' && c != '.' && c != '-' {
+			return fmt.Errorf("tun: interface name %q contains disallowed character %q", name, c)
+		}
+	}
+	return nil
+}
+
+var (
+	runOSCommand       = defaultRunOSCommand
+	handleCommandError func(cmd OSCommand, err error) error
+)
 
 func defaultRunOSCommand(cmd OSCommand) error {
 	out, err := exec.Command(cmd.Name, cmd.Args...).CombinedOutput()
@@ -138,6 +161,13 @@ func ConfigureInterface(cfg InterfaceConfig) error {
 	}
 	for _, cmd := range cmds {
 		if err := runOSCommand(cmd); err != nil {
+			if handleCommandError != nil {
+				if retryErr := handleCommandError(cmd, err); retryErr == nil {
+					continue
+				} else {
+					return retryErr
+				}
+			}
 			return err
 		}
 	}

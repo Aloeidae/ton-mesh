@@ -233,6 +233,10 @@ func (s *SOCKS5Server) handleConn(ctx context.Context, conn net.Conn) {
 		return
 	}
 	port := binary.BigEndian.Uint16(portBuf[:])
+	if port == 0 {
+		writeSOCKS5Reply(conn, repConnectionRefused)
+		return
+	}
 
 	if resolveErr != nil {
 		writeSOCKS5Reply(conn, repHostUnreachable)

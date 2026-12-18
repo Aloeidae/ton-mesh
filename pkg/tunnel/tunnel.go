@@ -31,6 +31,7 @@ const (
 	defaultEnforceInterval = 10 * time.Second
 	defaultHandshakeWait   = 10 * time.Second
 	defaultDialWait        = 5 * time.Second
+	halfCloseTimeout       = 30 * time.Second
 )
 
 var (
@@ -404,6 +405,10 @@ func (e *Exposer) Start(ctx context.Context) error {
 
 	if err := e.node.Start(runCtx); err != nil {
 		cancel()
+		e.mu.Lock()
+		e.started = false
+		e.cancel = nil
+		e.mu.Unlock()
 		return err
 	}
 
@@ -797,6 +802,7 @@ func splice(a, b net.Conn) {
 		if err == nil {
 			if cw, ok := dst.(interface{ CloseWrite() error }); ok {
 				_ = cw.CloseWrite()
+				_ = dst.SetReadDeadline(time.Now().Add(halfCloseTimeout))
 				return
 			}
 		}

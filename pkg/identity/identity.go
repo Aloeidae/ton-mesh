@@ -18,9 +18,12 @@ import (
 )
 
 const (
-	AnnouncementVersion    uint8  = 1
-	DefaultAnnouncementTTL uint32 = 300
-	MaxClockSkew                  = 2 * time.Minute
+	AnnouncementVersion      uint8  = 1
+	DefaultAnnouncementTTL   uint32 = 300
+	MaxAnnouncementTTL       uint32 = 86400
+	MaxAnnouncementEndpoints        = 16
+	MaxAnnouncementRelays           = 8
+	MaxClockSkew                    = 2 * time.Minute
 )
 
 // Little-endian TL constructor pub.ed25519 (0x4813b4c6).
@@ -35,6 +38,8 @@ var (
 	ErrInvalidSignature    = errors.New("invalid announcement signature")
 	ErrAnnouncementExpired = errors.New("announcement expired")
 	ErrFutureTimestamp     = errors.New("announcement timestamp too far in the future")
+	ErrMeshIPMismatch      = errors.New("announcement mesh_ip does not match derived IP for ADNL ID")
+	ErrInvalidAnnouncement = errors.New("invalid announcement bounds")
 )
 
 var meshSubnet = netip.MustParsePrefix("10.69.0.0/16")
@@ -131,6 +136,8 @@ func (id *Identity) SaveToFile(path string) error {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return fmt.Errorf("create key directory %q: %w", dir, err)
 		}
+	} else {
+		dir = "."
 	}
 
 	kf := KeyFile{
@@ -144,9 +151,30 @@ func (id *Identity) SaveToFile(path string) error {
 	}
 	data = append(data, '\n')
 
-	tmpPath := path + ".tmp"
-	if err := os.WriteFile(tmpPath, data, 0o600); err != nil {
+	tmp, err := os.CreateTemp(dir, ".node-key-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temporary keyfile in %q: %w", dir, err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		cleanup()
+		return fmt.Errorf("chmod temporary keyfile %q: %w", tmpPath, err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		cleanup()
 		return fmt.Errorf("write temporary keyfile %q: %w", tmpPath, err)
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return fmt.Errorf("sync temporary keyfile %q: %w", tmpPath, err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("close temporary keyfile %q: %w", tmpPath, err)
 	}
 	if err := os.Rename(tmpPath, path); err != nil {
 		_ = os.Remove(tmpPath)
@@ -281,9 +309,24 @@ func VerifyAnnouncement(rec *types.EndpointAnnouncement, now time.Time) error {
 		return fmt.Errorf("%w: got %s, derived %s", ErrADNLIDMismatch, rec.ADNLID.Hex(), derivedID.Hex())
 	}
 
+	if rec.TTL > MaxAnnouncementTTL {
+		return fmt.Errorf("%w: ttl %d exceeds max %d", ErrInvalidAnnouncement, rec.TTL, MaxAnnouncementTTL)
+	}
+	if len(rec.Endpoints) > MaxAnnouncementEndpoints {
+		return fmt.Errorf("%w: %d endpoints exceeds max %d", ErrInvalidAnnouncement, len(rec.Endpoints), MaxAnnouncementEndpoints)
+	}
+	if len(rec.Relays) > MaxAnnouncementRelays {
+		return fmt.Errorf("%w: %d relays exceeds max %d", ErrInvalidAnnouncement, len(rec.Relays), MaxAnnouncementRelays)
+	}
+
 	if rec.MeshIP != "" {
-		if _, err := netip.ParseAddr(rec.MeshIP); err != nil {
+		parsedIP, err := netip.ParseAddr(rec.MeshIP)
+		if err != nil {
 			return fmt.Errorf("invalid mesh_ip %q: %w", rec.MeshIP, err)
+		}
+		expectedIP := DeriveMeshIP(rec.ADNLID)
+		if parsedIP != expectedIP {
+			return fmt.Errorf("%w: got %s, derived %s", ErrMeshIPMismatch, parsedIP, expectedIP)
 		}
 	}
 

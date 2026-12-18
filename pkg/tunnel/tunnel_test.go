@@ -636,6 +636,16 @@ func (m *mockZeroYAMLTONGetter) RunGetMethod(ctx context.Context, blockInfo *ton
 			ownerSlice,
 			cell.BeginCell().EndCell(),
 		}), nil
+	case acl.GetterGetNFTAddressByIndex:
+		for raw := range m.nftOwners {
+			itemAddr, err := address.ParseRawAddr(raw)
+			if err != nil {
+				continue
+			}
+			itemSlice := cell.BeginCell().MustStoreAddr(itemAddr).EndCell().BeginParse()
+			return ton.NewExecutionResult([]any{itemSlice}), nil
+		}
+		return nil, fmt.Errorf("no nft address registered")
 	default:
 		return nil, fmt.Errorf("unexpected getter %s", method)
 	}
@@ -904,5 +914,37 @@ func TestExposeAndConnectZeroYAMLNFTDeviceCert(t *testing.T) {
 	})
 	if err := afterTransferConn.VerifyConnection(ctx); err == nil {
 		t.Fatalf("expected Bob rejected after NFT transfer to Charlie")
+	}
+}
+
+func TestExposerStartFailureResetsStarted(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	occupiedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen occupied port: %v", err)
+	}
+	defer occupiedLn.Close()
+
+	srvID, _ := identity.Generate()
+	exposer, err := NewExposer(ExposeConfig{
+		Identity:   srvID,
+		TargetAddr: "127.0.0.1:8080",
+		ListenAddr: occupiedLn.Addr().String(),
+		ACL:        acl.NewStaticACL(acl.WithOpenMode(true)),
+	})
+	if err != nil {
+		t.Fatalf("NewExposer: %v", err)
+	}
+	if err := exposer.Start(ctx); err == nil {
+		_ = exposer.Close()
+		t.Fatal("expected Exposer.Start on occupied address to fail")
+	}
+	exposer.mu.Lock()
+	started := exposer.started
+	exposer.mu.Unlock()
+	if started {
+		t.Fatal("expected Exposer.started to be reset to false after failed Start")
 	}
 }

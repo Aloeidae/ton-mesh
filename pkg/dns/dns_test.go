@@ -2,6 +2,7 @@ package dns
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"net"
 	"net/netip"
@@ -251,5 +252,149 @@ func TestLocalDNSServerLiveUDPQueries(t *testing.T) {
 	gotExtIP, ok := msgExt.Answers[0].IPv4()
 	if !ok || gotExtIP != extIP {
 		t.Fatalf("upstream IP mismatch: got %s, want %s", gotExtIP, extIP)
+	}
+}
+
+func TestDNSServerDropsResponseAndNonZeroOpcode(t *testing.T) {
+	srv := NewLocalDNSServer(NewMeshResolver())
+
+	q, err := BuildDNSQuery(0x1111, "gpu-1.ton", TypeA)
+	if err != nil {
+		t.Fatalf("BuildDNSQuery: %v", err)
+	}
+
+	respPkt := append([]byte(nil), q...)
+	binary.BigEndian.PutUint16(respPkt[2:4], flagQR|flagRD)
+	if out, err := srv.HandleQuery(context.Background(), respPkt); err != nil || out != nil {
+		t.Fatalf("expected QR=1 packet dropped, got len=%d err=%v", len(out), err)
+	}
+
+	opcodePkt := append([]byte(nil), q...)
+	binary.BigEndian.PutUint16(opcodePkt[2:4], (1<<11)|flagRD)
+	if out, err := srv.HandleQuery(context.Background(), opcodePkt); err != nil || out != nil {
+		t.Fatalf("expected Opcode!=0 packet dropped, got len=%d err=%v", len(out), err)
+	}
+}
+
+func TestDNSServerDecodeNameHardening(t *testing.T) {
+	// Forward pointer from offset 12 to offset 16.
+	fwdPkt := make([]byte, 24)
+	fwdPkt[12] = 0xc0
+	fwdPkt[13] = 16
+	fwdPkt[16] = 1
+	fwdPkt[17] = 'a'
+	fwdPkt[18] = 0
+	if _, _, err := DecodeDomainName(fwdPkt, 12); !errors.Is(err, ErrMalformedPacket) {
+		t.Fatalf("expected ErrMalformedPacket for forward pointer, got %v", err)
+	}
+
+	// Pointer into header (offset 4).
+	hdrPtr := make([]byte, 16)
+	hdrPtr[12] = 0xc0
+	hdrPtr[13] = 4
+	if _, _, err := DecodeDomainName(hdrPtr, 12); !errors.Is(err, ErrMalformedPacket) {
+		t.Fatalf("expected ErrMalformedPacket for header pointer, got %v", err)
+	}
+
+	// Overlong name (>255 wire bytes).
+	longPkt := make([]byte, dnsHeaderSize)
+	for i := 0; i < 5; i++ {
+		longPkt = append(longPkt, 60)
+		for j := 0; j < 60; j++ {
+			longPkt = append(longPkt, 'a')
+		}
+	}
+	longPkt = append(longPkt, 0)
+	if _, _, err := DecodeDomainName(longPkt, dnsHeaderSize); !errors.Is(err, ErrMalformedPacket) {
+		t.Fatalf("expected ErrMalformedPacket for >255 byte name, got %v", err)
+	}
+}
+
+func TestDNSServerNODATAAndMeshPTRNoLeak(t *testing.T) {
+	ctx := context.Background()
+	resolver := NewMeshResolver()
+	id1, _ := identity.Generate()
+	_ = resolver.Register("node1.myteam.ton", id1.ADNLID, netip.MustParseAddr("10.69.1.2"))
+
+	// Unreachable upstream to verify mesh PTR does not forward and non-mesh PTR returns SERVFAIL.
+	srv := NewLocalDNSServer(resolver, WithUpstream("127.0.0.1:1"), WithUpstreamTimeout(100*time.Millisecond))
+
+	// Unsupported RR type (HTTPS=65) on existing .ton name returns NOERROR (NODATA).
+	qHTTPS, _ := BuildDNSQuery(0x7001, "node1.myteam.ton", 65)
+	respHTTPS, err := srv.HandleQuery(ctx, qHTTPS)
+	if err != nil {
+		t.Fatalf("HandleQuery(HTTPS): %v", err)
+	}
+	msgHTTPS, err := ParseDNSMessage(respHTTPS)
+	if err != nil || msgHTTPS.Header.RCode() != RCodeNoError || len(msgHTTPS.Answers) != 0 {
+		t.Fatalf("expected NODATA for HTTPS on existing .ton name, got %+v err=%v", msgHTTPS, err)
+	}
+
+	// Unregistered 10.69.0.0/16 PTR must return NXDOMAIN locally without forwarding to upstream.
+	qMeshPTR, _ := BuildDNSQuery(0x7002, "99.99.69.10.in-addr.arpa", TypePTR)
+	respMeshPTR, err := srv.HandleQuery(ctx, qMeshPTR)
+	if err != nil {
+		t.Fatalf("HandleQuery(mesh PTR): %v", err)
+	}
+	msgMeshPTR, err := ParseDNSMessage(respMeshPTR)
+	if err != nil || msgMeshPTR.Header.RCode() != RCodeNameError {
+		t.Fatalf("expected NXDOMAIN for unregistered mesh PTR, got rcode=%d err=%v", msgMeshPTR.Header.RCode(), err)
+	}
+
+	// Non-mesh PTR with failing upstream must return SERVFAIL.
+	qExtPTR, _ := BuildDNSQuery(0x7003, "1.1.1.1.in-addr.arpa", TypePTR)
+	respExtPTR, err := srv.HandleQuery(ctx, qExtPTR)
+	if err != nil {
+		t.Fatalf("HandleQuery(ext PTR): %v", err)
+	}
+	msgExtPTR, err := ParseDNSMessage(respExtPTR)
+	if err != nil || msgExtPTR.Header.RCode() != RCodeServerFailure {
+		t.Fatalf("expected SERVFAIL for failing upstream PTR, got rcode=%d err=%v", msgExtPTR.Header.RCode(), err)
+	}
+}
+
+func TestMeshResolverConflictAndNegativeCache(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	mockTON := newMockTONDNSBackend()
+	resolver := NewMeshResolver(
+		WithTONDNS(mockTON),
+		WithCacheTTL(30*time.Second),
+		WithClock(func() time.Time { return now }),
+	)
+
+	id1, _ := identity.Generate()
+	id2, _ := identity.Generate()
+	ip1 := netip.MustParseAddr("10.69.2.1")
+	ip2 := netip.MustParseAddr("10.69.2.2")
+
+	if err := resolver.Register("alpha.ton", id1.ADNLID, ip1); err != nil {
+		t.Fatalf("Register alpha: %v", err)
+	}
+	if err := resolver.Register("alpha.ton", id2.ADNLID, ip2); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict on duplicate name with different ADNL ID, got %v", err)
+	}
+	if err := resolver.Register("beta.ton", id2.ADNLID, ip1); !errors.Is(err, ErrConflict) {
+		t.Fatalf("expected ErrConflict on duplicate IP with different ADNL ID, got %v", err)
+	}
+	if err := resolver.Register("alpha-new.ton", id1.ADNLID, ip2); err != nil {
+		t.Fatalf("Register same ADNL ID rename: %v", err)
+	}
+	if _, _, err := resolver.ResolveName(ctx, "alpha.ton"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected old name cleaned up on rename, got %v", err)
+	}
+
+	callsBefore := mockTON.calls
+	if _, _, err := resolver.ResolveName(ctx, "nope.ton"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound: %v", err)
+	}
+	if mockTON.calls != callsBefore+1 {
+		t.Fatalf("expected %d TON DNS calls, got %d", callsBefore+1, mockTON.calls)
+	}
+	if _, _, err := resolver.ResolveName(ctx, "nope.ton"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected cached ErrNotFound: %v", err)
+	}
+	if mockTON.calls != callsBefore+1 {
+		t.Fatalf("expected negative cache hit (calls=%d), got %d", callsBefore+1, mockTON.calls)
 	}
 }

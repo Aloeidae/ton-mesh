@@ -31,9 +31,11 @@ const (
 	streamStatusOK  byte = 0x00
 	streamStatusErr byte = 0x01
 
-	maxForwardAddrLen = 512
-	maxStreamErrLen   = 512
-	maxPacketSize     = 65535
+	maxForwardAddrLen              = 512
+	maxStreamErrLen                = 512
+	maxPacketSize                  = 65535
+	maxConcurrentInboundHandshakes = 64
+	streamHeaderTimeout            = 5 * time.Second
 )
 
 var (
@@ -107,8 +109,9 @@ func (s *peerSession) close() {
 
 // Node manages authenticated yamux sessions over direct (TCP or QUIC) or relayed links.
 type Node struct {
-	cfg     NodeConfig
-	localID types.ADNLID
+	cfg        NodeConfig
+	localID    types.ADNLID
+	inboundSem chan struct{}
 
 	mu           sync.Mutex
 	started      bool
@@ -147,6 +150,7 @@ func NewNode(cfg NodeConfig) (*Node, error) {
 	return &Node{
 		cfg:          cfg,
 		localID:      DeriveADNLID(pub),
+		inboundSem:   make(chan struct{}, maxConcurrentInboundHandshakes),
 		relayClients: make(map[string]*relay.Client),
 		sessions:     make(map[types.ADNLID]*peerSession),
 		dialLocks:    make(map[types.ADNLID]*sync.Mutex),
@@ -449,6 +453,13 @@ func (n *Node) acceptRelayPoolLoop(ctx context.Context, pool *relay.RelayPool) {
 }
 
 func (n *Node) handleInboundConn(ctx context.Context, conn net.Conn, endpoint string, viaRelay bool) {
+	select {
+	case n.inboundSem <- struct{}{}:
+	default:
+		_ = conn.Close()
+		return
+	}
+
 	var (
 		res *HandshakeResult
 		err error
@@ -458,6 +469,7 @@ func (n *Node) handleInboundConn(ctx context.Context, conn net.Conn, endpoint st
 	} else {
 		res, err = ServerHandshakeWithCert(ctx, conn, n.cfg.PrivateKey, n.cfg.MeshID, n.cfg.ACL, n.cfg.DeviceCert, n.cfg.HandshakeTimeout)
 	}
+	<-n.inboundSem
 	if err != nil {
 		_ = conn.Close()
 		return
@@ -547,6 +559,7 @@ func (n *Node) serveSessionStreams(ctx context.Context, sess *peerSession) {
 }
 
 func (n *Node) handleStream(ctx context.Context, sess *peerSession, stream net.Conn) {
+	_ = stream.SetReadDeadline(time.Now().Add(streamHeaderTimeout))
 	var hdr [1]byte
 	if _, err := io.ReadFull(stream, hdr[:]); err != nil {
 		_ = stream.Close()
@@ -559,6 +572,7 @@ func (n *Node) handleStream(ctx context.Context, sess *peerSession, stream net.C
 	case StreamTypeTCPForward:
 		n.handleTCPForwardStream(ctx, stream)
 	case StreamTypePacket:
+		_ = stream.SetReadDeadline(time.Time{})
 		n.handlePacketStream(sess.remoteID, stream)
 	default:
 		_ = stream.Close()
@@ -567,6 +581,7 @@ func (n *Node) handleStream(ctx context.Context, sess *peerSession, stream net.C
 
 func (n *Node) handlePingStream(stream net.Conn) {
 	defer stream.Close()
+	_ = stream.SetDeadline(time.Now().Add(streamHeaderTimeout))
 	var nonce [8]byte
 	if _, err := io.ReadFull(stream, nonce[:]); err != nil {
 		return
@@ -579,6 +594,7 @@ func (n *Node) handlePingStream(stream net.Conn) {
 
 func (n *Node) handleTCPForwardStream(ctx context.Context, stream net.Conn) {
 	defer stream.Close()
+	_ = stream.SetReadDeadline(time.Now().Add(streamHeaderTimeout))
 
 	var lenBuf [2]byte
 	if _, err := io.ReadFull(stream, lenBuf[:]); err != nil {
@@ -593,6 +609,7 @@ func (n *Node) handleTCPForwardStream(ctx context.Context, stream net.Conn) {
 	if _, err := io.ReadFull(stream, addrBytes); err != nil {
 		return
 	}
+	_ = stream.SetReadDeadline(time.Time{})
 	targetAddr := string(addrBytes)
 
 	if !n.cfg.AllowedTargetCheck(targetAddr) {
@@ -608,6 +625,10 @@ func (n *Node) handleTCPForwardStream(ctx context.Context, stream net.Conn) {
 			return
 		}
 		dialAddr = resolved
+		if !n.cfg.AllowedTargetCheck(dialAddr) {
+			writeStreamErr(stream, ErrTargetForbidden.Error())
+			return
+		}
 	}
 
 	dialer := net.Dialer{Timeout: n.cfg.DialTimeout}

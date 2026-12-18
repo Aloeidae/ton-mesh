@@ -13,7 +13,7 @@ func platformConfigureCommands(cfg normalizedInterfaceConfig) ([]OSCommand, erro
 		},
 		{
 			Name: "netsh",
-			Args: []string{"interface", "ipv4", "set", "subinterface", cfg.name, fmt.Sprintf("mtu=%d", cfg.mtu)},
+			Args: []string{"interface", "ipv4", "set", "subinterface", "interface=" + cfg.name, fmt.Sprintf("mtu=%d", cfg.mtu)},
 		},
 	}, nil
 }

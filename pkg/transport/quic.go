@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"math/big"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -79,24 +80,123 @@ type QUICStreamConn struct {
 	remoteAddr net.Addr
 	onClose    func()
 
-	mu          sync.Mutex
-	readCancel  context.CancelFunc
-	writeCancel context.CancelFunc
-	closeOnce   sync.Once
+	readMu  sync.Mutex
+	writeMu sync.Mutex
+
+	mu            sync.Mutex
+	closed        bool
+	readDeadline  time.Time
+	writeDeadline time.Time
+	readCancel    context.CancelFunc
+	writeCancel   context.CancelFunc
+	readTimer     *time.Timer
+	writeTimer    *time.Timer
+	closeOnce     sync.Once
 }
 
-func (c *QUICStreamConn) Read(p []byte) (int, error) { return c.stream.Read(p) }
+func (c *QUICStreamConn) beginRead() (context.Context, context.CancelFunc, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil, nil, net.ErrClosed
+	}
+	if !c.readDeadline.IsZero() && !c.readDeadline.After(time.Now()) {
+		return nil, nil, os.ErrDeadlineExceeded
+	}
+	var (
+		ctx    context.Context
+		cancel context.CancelFunc
+	)
+	if !c.readDeadline.IsZero() {
+		ctx, cancel = context.WithDeadline(context.Background(), c.readDeadline)
+	} else {
+		ctx, cancel = context.WithCancel(context.Background())
+	}
+	c.readCancel = cancel
+	return ctx, cancel, nil
+}
+
+func (c *QUICStreamConn) endRead(cancel context.CancelFunc) {
+	c.mu.Lock()
+	c.readCancel = nil
+	c.mu.Unlock()
+	cancel()
+}
+
+func (c *QUICStreamConn) beginWrite() (context.Context, context.CancelFunc, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil, nil, net.ErrClosed
+	}
+	if !c.writeDeadline.IsZero() && !c.writeDeadline.After(time.Now()) {
+		return nil, nil, os.ErrDeadlineExceeded
+	}
+	var (
+		ctx    context.Context
+		cancel context.CancelFunc
+	)
+	if !c.writeDeadline.IsZero() {
+		ctx, cancel = context.WithDeadline(context.Background(), c.writeDeadline)
+	} else {
+		ctx, cancel = context.WithCancel(context.Background())
+	}
+	c.writeCancel = cancel
+	return ctx, cancel, nil
+}
+
+func (c *QUICStreamConn) endWrite(cancel context.CancelFunc) {
+	c.mu.Lock()
+	c.writeCancel = nil
+	c.mu.Unlock()
+	cancel()
+}
+
+func (c *QUICStreamConn) Read(p []byte) (int, error) {
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+
+	ctx, cancel, err := c.beginRead()
+	if err != nil {
+		return 0, err
+	}
+	defer c.endRead(cancel)
+
+	c.stream.SetReadContext(ctx)
+	return c.stream.Read(p)
+}
+
 func (c *QUICStreamConn) Write(p []byte) (int, error) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
+	ctx, cancel, err := c.beginWrite()
+	if err != nil {
+		return 0, err
+	}
+	defer c.endWrite(cancel)
+
+	c.stream.SetWriteContext(ctx)
 	n, err := c.stream.Write(p)
 	if err != nil {
 		return n, err
 	}
 	return n, c.stream.Flush()
 }
+
 func (c *QUICStreamConn) Close() error {
 	var err error
 	c.closeOnce.Do(func() {
 		c.mu.Lock()
+		c.closed = true
+		if c.readTimer != nil {
+			c.readTimer.Stop()
+			c.readTimer = nil
+		}
+		if c.writeTimer != nil {
+			c.writeTimer.Stop()
+			c.writeTimer = nil
+		}
 		if c.readCancel != nil {
 			c.readCancel()
 			c.readCancel = nil
@@ -125,33 +225,59 @@ func (c *QUICStreamConn) SetDeadline(t time.Time) error {
 func (c *QUICStreamConn) SetReadDeadline(t time.Time) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.readCancel != nil {
-		c.readCancel()
-		c.readCancel = nil
+	c.readDeadline = t
+	if c.readTimer != nil {
+		c.readTimer.Stop()
+		c.readTimer = nil
 	}
 	if t.IsZero() {
-		c.stream.SetReadContext(context.Background())
 		return nil
 	}
-	ctx, cancel := context.WithDeadline(context.Background(), t)
-	c.readCancel = cancel
-	c.stream.SetReadContext(ctx)
+	d := time.Until(t)
+	if d <= 0 {
+		if c.readCancel != nil {
+			c.readCancel()
+		}
+		return nil
+	}
+	if c.readCancel != nil {
+		c.readTimer = time.AfterFunc(d, func() {
+			c.mu.Lock()
+			if !c.readDeadline.IsZero() && !c.readDeadline.After(time.Now()) && c.readCancel != nil {
+				c.readCancel()
+			}
+			c.mu.Unlock()
+		})
+	}
 	return nil
 }
 func (c *QUICStreamConn) SetWriteDeadline(t time.Time) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.writeCancel != nil {
-		c.writeCancel()
-		c.writeCancel = nil
+	c.writeDeadline = t
+	if c.writeTimer != nil {
+		c.writeTimer.Stop()
+		c.writeTimer = nil
 	}
 	if t.IsZero() {
-		c.stream.SetWriteContext(context.Background())
 		return nil
 	}
-	ctx, cancel := context.WithDeadline(context.Background(), t)
-	c.writeCancel = cancel
-	c.stream.SetWriteContext(ctx)
+	d := time.Until(t)
+	if d <= 0 {
+		if c.writeCancel != nil {
+			c.writeCancel()
+		}
+		return nil
+	}
+	if c.writeCancel != nil {
+		c.writeTimer = time.AfterFunc(d, func() {
+			c.mu.Lock()
+			if !c.writeDeadline.IsZero() && !c.writeDeadline.After(time.Now()) && c.writeCancel != nil {
+				c.writeCancel()
+			}
+			c.mu.Unlock()
+		})
+	}
 	return nil
 }
 
@@ -209,6 +335,9 @@ func (l *QUICListener) AcceptStream(ctx context.Context) (*QUICStreamConn, *quic
 		stream:     stream,
 		localAddr:  net.UDPAddrFromAddrPort(l.endpoint.LocalAddr()),
 		remoteAddr: net.UDPAddrFromAddrPort(qconn.RemoteAddr()),
+		onClose: func() {
+			qconn.Abort(nil)
+		},
 	}, qconn, nil
 }
 

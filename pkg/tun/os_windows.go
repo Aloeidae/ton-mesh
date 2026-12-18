@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 const (
@@ -24,72 +26,80 @@ var (
 	ErrOSUnsupported  = errors.New("tun: OS TUN device unsupported on this platform")
 	ErrWinTunNotFound = errors.New("tun: wintun.dll not found")
 
-	kernel32DLL       = syscall.NewLazyDLL("kernel32.dll")
+	kernel32DLL       = windows.NewLazySystemDLL("kernel32.dll")
 	procRtlMoveMemory = kernel32DLL.NewProc("RtlMoveMemory")
 )
 
 type wintunAPI struct {
-	dll                 *syscall.LazyDLL
-	createAdapter       *syscall.LazyProc
-	openAdapter         *syscall.LazyProc
-	closeAdapter        *syscall.LazyProc
-	startSession        *syscall.LazyProc
-	endSession          *syscall.LazyProc
-	getReadWaitEvent    *syscall.LazyProc
-	receivePacket       *syscall.LazyProc
-	releaseReceivePkt   *syscall.LazyProc
-	allocateSendPacket  *syscall.LazyProc
-	sendPacket          *syscall.LazyProc
+	dll                *windows.DLL
+	createAdapter      *windows.Proc
+	openAdapter        *windows.Proc
+	closeAdapter       *windows.Proc
+	startSession       *windows.Proc
+	endSession         *windows.Proc
+	getReadWaitEvent   *windows.Proc
+	receivePacket      *windows.Proc
+	releaseReceivePkt  *windows.Proc
+	allocateSendPacket *windows.Proc
+	sendPacket         *windows.Proc
 }
 
 func loadWinTun() (*wintunAPI, error) {
-	dll := syscall.NewLazyDLL("wintun.dll")
-	if err := dll.Load(); err != nil {
+	const searchFlags = windows.LOAD_LIBRARY_SEARCH_APPLICATION_DIR | windows.LOAD_LIBRARY_SEARCH_SYSTEM32
+	h, err := windows.LoadLibraryEx("wintun.dll", 0, searchFlags)
+	if err != nil {
 		return nil, fmt.Errorf(
 			"%w (%v): download wintun.dll from https://www.wintun.net/ and place it next to ton-mesh.exe or in System32, or use MemoryDevice / SOCKS5 proxy",
 			ErrWinTunNotFound, err,
 		)
 	}
-	api := &wintunAPI{
-		dll:                dll,
-		createAdapter:      dll.NewProc("WintunCreateAdapter"),
-		openAdapter:        dll.NewProc("WintunOpenAdapter"),
-		closeAdapter:       dll.NewProc("WintunCloseAdapter"),
-		startSession:       dll.NewProc("WintunStartSession"),
-		endSession:         dll.NewProc("WintunEndSession"),
-		getReadWaitEvent:   dll.NewProc("WintunGetReadWaitEvent"),
-		receivePacket:      dll.NewProc("WintunReceivePacket"),
-		releaseReceivePkt:  dll.NewProc("WintunReleaseReceivePacket"),
-		allocateSendPacket: dll.NewProc("WintunAllocateSendPacket"),
-		sendPacket:         dll.NewProc("WintunSendPacket"),
-	}
-	for _, p := range []*syscall.LazyProc{
-		api.createAdapter,
-		api.openAdapter,
-		api.closeAdapter,
-		api.startSession,
-		api.endSession,
-		api.getReadWaitEvent,
-		api.receivePacket,
-		api.releaseReceivePkt,
-		api.allocateSendPacket,
-		api.sendPacket,
-	} {
-		if err := p.Find(); err != nil {
-			return nil, fmt.Errorf("tun: incomplete wintun.dll (%s): %w", p.Name, err)
+	dll := &windows.DLL{Name: "wintun.dll", Handle: h}
+	findProc := func(name string) (*windows.Proc, error) {
+		p, err := dll.FindProc(name)
+		if err != nil {
+			return nil, fmt.Errorf("tun: incomplete wintun.dll (%s): %w", name, err)
 		}
+		return p, nil
+	}
+
+	api := &wintunAPI{dll: dll}
+	procs := []struct {
+		name string
+		dst  **windows.Proc
+	}{
+		{"WintunCreateAdapter", &api.createAdapter},
+		{"WintunOpenAdapter", &api.openAdapter},
+		{"WintunCloseAdapter", &api.closeAdapter},
+		{"WintunStartSession", &api.startSession},
+		{"WintunEndSession", &api.endSession},
+		{"WintunGetReadWaitEvent", &api.getReadWaitEvent},
+		{"WintunReceivePacket", &api.receivePacket},
+		{"WintunReleaseReceivePacket", &api.releaseReceivePkt},
+		{"WintunAllocateSendPacket", &api.allocateSendPacket},
+		{"WintunSendPacket", &api.sendPacket},
+	}
+	for _, spec := range procs {
+		p, err := findProc(spec.name)
+		if err != nil {
+			_ = dll.Release()
+			return nil, err
+		}
+		*spec.dst = p
 	}
 	return api, nil
 }
 
 type WindowsDevice struct {
-	api       *wintunAPI
-	adapter   uintptr
-	session   uintptr
-	readEvent syscall.Handle
-	name      string
-	mtu       int
+	api        *wintunAPI
+	adapter    uintptr
+	session    uintptr
+	readEvent  windows.Handle
+	closeEvent windows.Handle
+	name       string
+	mtu        int
 
+	ioMu      sync.RWMutex
+	writeMu   sync.Mutex
 	closed    atomic.Bool
 	closeOnce sync.Once
 }
@@ -140,13 +150,20 @@ func OpenOSDevice(name string, mtu int) (Device, error) {
 	}
 
 	ev, _, _ := api.getReadWaitEvent.Call(session)
+	closeEv, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		_, _, _ = api.endSession.Call(session)
+		_, _, _ = api.closeAdapter.Call(adapter)
+		return nil, fmt.Errorf("tun: CreateEvent failed: %w", err)
+	}
 	return &WindowsDevice{
-		api:       api,
-		adapter:   adapter,
-		session:   session,
-		readEvent: syscall.Handle(ev),
-		name:      name,
-		mtu:       mtu,
+		api:        api,
+		adapter:    adapter,
+		session:    session,
+		readEvent:  windows.Handle(ev),
+		closeEvent: closeEv,
+		name:       name,
+		mtu:        mtu,
 	}, nil
 }
 
@@ -156,12 +173,19 @@ func (d *WindowsDevice) ReadPacket(buf []byte) (int, error) {
 			return 0, io.EOF
 		}
 
+		d.ioMu.RLock()
+		if d.closed.Load() || d.session == 0 {
+			d.ioMu.RUnlock()
+			return 0, io.EOF
+		}
+
 		var pktSize uint32
 		pktPtr, _, callErr := d.api.receivePacket.Call(d.session, uintptr(unsafe.Pointer(&pktSize)))
 		if pktPtr != 0 {
 			n := int(pktSize)
 			if len(buf) < n {
 				_, _, _ = d.api.releaseReceivePkt.Call(d.session, pktPtr)
+				d.ioMu.RUnlock()
 				return 0, ErrBufferTooShort
 			}
 			if n > 0 {
@@ -172,16 +196,29 @@ func (d *WindowsDevice) ReadPacket(buf []byte) (int, error) {
 				)
 			}
 			_, _, _ = d.api.releaseReceivePkt.Call(d.session, pktPtr)
+			d.ioMu.RUnlock()
 			return n, nil
 		}
 
 		if errors.Is(callErr, errNoMoreItems) {
 			if d.closed.Load() {
+				d.ioMu.RUnlock()
 				return 0, io.EOF
 			}
-			_, _ = syscall.WaitForSingleObject(d.readEvent, waitPollMilliseconds)
+			if d.closeEvent != 0 {
+				handles := []windows.Handle{d.closeEvent, d.readEvent}
+				waitRes, _ := windows.WaitForMultipleObjects(handles, false, waitPollMilliseconds)
+				d.ioMu.RUnlock()
+				if waitRes == windows.WAIT_OBJECT_0 {
+					return 0, io.EOF
+				}
+			} else {
+				_, _ = windows.WaitForSingleObject(d.readEvent, waitPollMilliseconds)
+				d.ioMu.RUnlock()
+			}
 			continue
 		}
+		d.ioMu.RUnlock()
 		if d.closed.Load() {
 			return 0, io.EOF
 		}
@@ -190,12 +227,22 @@ func (d *WindowsDevice) ReadPacket(buf []byte) (int, error) {
 }
 
 func (d *WindowsDevice) WritePacket(pkt []byte) (int, error) {
-	if d.closed.Load() {
-		return 0, ErrDeviceClosed
-	}
 	if len(pkt) == 0 {
+		if d.closed.Load() {
+			return 0, ErrDeviceClosed
+		}
 		return 0, nil
 	}
+
+	d.ioMu.RLock()
+	defer d.ioMu.RUnlock()
+
+	if d.closed.Load() || d.session == 0 {
+		return 0, ErrDeviceClosed
+	}
+
+	d.writeMu.Lock()
+	defer d.writeMu.Unlock()
 
 	pktPtr, _, callErr := d.api.allocateSendPacket.Call(d.session, uintptr(uint32(len(pkt))))
 	if pktPtr == 0 {
@@ -225,6 +272,11 @@ func (d *WindowsDevice) MTU() int {
 func (d *WindowsDevice) Close() error {
 	d.closeOnce.Do(func() {
 		d.closed.Store(true)
+		if d.closeEvent != 0 {
+			_ = windows.SetEvent(d.closeEvent)
+		}
+
+		d.ioMu.Lock()
 		if d.session != 0 {
 			_, _, _ = d.api.endSession.Call(d.session)
 			d.session = 0
@@ -233,6 +285,12 @@ func (d *WindowsDevice) Close() error {
 			_, _, _ = d.api.closeAdapter.Call(d.adapter)
 			d.adapter = 0
 		}
+		if d.closeEvent != 0 {
+			_ = windows.CloseHandle(d.closeEvent)
+			d.closeEvent = 0
+		}
+		d.readEvent = 0
+		d.ioMu.Unlock()
 	})
 	return nil
 }

@@ -616,4 +616,47 @@ describe('MeshACL', () => {
         expect(artifact.meshIdHex).toBe(derivedId.toString(16).padStart(64, '0'));
         expect(artifact.tonTransferUri.startsWith('ton://transfer/')).toBe(true);
     });
+
+    it('allows owner-only Withdraw of excess balance above storage reserve', async () => {
+        const opWithdraw = 0x10000007;
+        const body = beginCell().storeUint(opWithdraw, 32).storeUint(42, 64).endCell();
+
+        await owner.send({
+            to: meshACL.address,
+            value: toNano('1.0'),
+            body: beginCell().endCell(),
+        });
+
+        const attackerAttempt = await attacker.send({
+            to: meshACL.address,
+            value: toNano('0.05'),
+            body,
+        });
+        expect(attackerAttempt.transactions).toHaveTransaction({
+            from: attacker.address,
+            to: meshACL.address,
+            success: false,
+            exitCode: MeshACLErrors.Unauthorized,
+        });
+
+        const withdrawRes = await owner.send({
+            to: meshACL.address,
+            value: toNano('0.05'),
+            body,
+        });
+        expect(withdrawRes.transactions).toHaveTransaction({
+            from: owner.address,
+            to: meshACL.address,
+            success: true,
+        });
+        expect(withdrawRes.transactions).toHaveTransaction({
+            from: meshACL.address,
+            to: owner.address,
+            success: true,
+        });
+
+        const state = await blockchain.getContract(meshACL.address);
+        expect(state.balance).toBeGreaterThanOrEqual(toNano('0.049'));
+        expect(state.balance).toBeLessThanOrEqual(toNano('0.051'));
+    });
 });

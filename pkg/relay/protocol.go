@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"time"
 
 	"github.com/Aloeidae/ton-mesh/pkg/types"
 )
@@ -24,17 +25,20 @@ const (
 )
 
 const (
-	maxErrorMsgLen     = 1024
-	maxTimestampSkew   = 300 // seconds
-	registerSignDomain = "ton-mesh-relay-register-v1"
+	maxErrorMsgLen      = 1024
+	maxTimestampSkew    = 300 // seconds
+	registerSignDomain  = "ton-mesh-relay-register-v1"
+	connectSignDomain   = "ton-mesh-relay-connect-v1"
+	defaultWriteTimeout = 5 * time.Second
 )
 
 var (
-	ErrInvalidSignature = errors.New("relay: invalid registration signature")
-	ErrADNLIDMismatch   = errors.New("relay: ADNL ID does not match ed25519 public key")
-	ErrPeerNotFound     = errors.New("relay: target peer not registered")
-	ErrSessionNotFound  = errors.New("relay: session not found")
-	ErrClientClosed     = errors.New("relay: client closed")
+	ErrInvalidSignature        = errors.New("relay: invalid registration signature")
+	ErrInvalidConnectSignature = errors.New("relay: invalid connect signature")
+	ErrADNLIDMismatch          = errors.New("relay: ADNL ID does not match ed25519 public key")
+	ErrPeerNotFound            = errors.New("relay: target peer not registered")
+	ErrSessionNotFound         = errors.New("relay: session not found")
+	ErrClientClosed            = errors.New("relay: client closed")
 )
 
 var tlPubEd25519Prefix = [4]byte{0xc6, 0xb4, 0x13, 0x48}
@@ -60,9 +64,24 @@ func registerSignPayload(adnlID types.ADNLID, pub ed25519.PublicKey, timestamp i
 	return buf
 }
 
+func connectSignPayload(targetID, sourceID types.ADNLID, pub ed25519.PublicKey, timestamp int64) []byte {
+	buf := make([]byte, 0, len(connectSignDomain)+32+32+32+8)
+	buf = append(buf, connectSignDomain...)
+	buf = append(buf, targetID[:]...)
+	buf = append(buf, sourceID[:]...)
+	buf = append(buf, pub...)
+	var ts [8]byte
+	binary.BigEndian.PutUint64(ts[:], uint64(timestamp))
+	buf = append(buf, ts[:]...)
+	return buf
+}
+
 func writeErrorMsg(w io.Writer, msg string) error {
 	if len(msg) > maxErrorMsgLen {
 		msg = msg[:maxErrorMsgLen]
+	}
+	if dw, ok := w.(interface{ SetWriteDeadline(time.Time) error }); ok {
+		_ = dw.SetWriteDeadline(time.Now().Add(defaultWriteTimeout))
 	}
 	buf := make([]byte, 1+2+len(msg))
 	buf[0] = MsgError

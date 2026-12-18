@@ -9,8 +9,10 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -297,4 +299,91 @@ func (d *testDiscovery) Lookup(_ context.Context, _ [32]byte, id types.ADNLID) (
 
 func (d *testDiscovery) DiscoverPeers(_ context.Context, _ [32]byte) ([]*types.EndpointAnnouncement, error) {
 	return nil, nil
+}
+
+type flakyReadDevice struct {
+	packets  chan []byte
+	done     chan struct{}
+	once     sync.Once
+	failed   atomic.Bool
+	closeHit atomic.Bool
+}
+
+func (d *flakyReadDevice) ReadPacket(buf []byte) (int, error) {
+	if d.failed.CompareAndSwap(false, true) {
+		return 0, errors.New("transient read error")
+	}
+	select {
+	case <-d.done:
+		return 0, io.EOF
+	case pkt := <-d.packets:
+		return copy(buf, pkt), nil
+	}
+}
+
+func (d *flakyReadDevice) WritePacket(pkt []byte) (int, error) { return len(pkt), nil }
+func (d *flakyReadDevice) Name() string                        { return "flaky0" }
+func (d *flakyReadDevice) MTU() int                            { return DefaultMTU }
+func (d *flakyReadDevice) Close() error {
+	d.once.Do(func() {
+		d.closeHit.Store(true)
+		close(d.done)
+	})
+	return nil
+}
+
+func TestRouterTransientReadErrorAndCleanClose(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var idB types.ADNLID
+	idB[0] = 0x22
+	ipA := netip.MustParseAddr("10.69.0.10")
+	ipB := netip.MustParseAddr("10.69.0.20")
+	resolver := &mockResolver{byIP: map[netip.Addr]types.ADNLID{ipB: idB}}
+
+	dev := &flakyReadDevice{
+		packets: make(chan []byte, 4),
+		done:    make(chan struct{}),
+	}
+
+	sentCh := make(chan []byte, 1)
+	router := NewRouter(dev, resolver, func(_ context.Context, target types.ADNLID, pkt []byte) error {
+		if target == idB {
+			sentCh <- pkt
+		}
+		return nil
+	})
+	if err := router.Start(ctx); err != nil {
+		t.Fatalf("router.Start: %v", err)
+	}
+
+	pkt := buildIPv4Packet(ipA, ipB, []byte("after-transient-err"))
+	dev.packets <- pkt
+
+	select {
+	case got := <-sentCh:
+		if !bytes.Equal(got, pkt) {
+			t.Fatalf("packet mismatch")
+		}
+	case <-ctx.Done():
+		t.Fatalf("router exited instead of surviving transient ReadPacket error")
+	}
+
+	if st := router.Stats(); st.PacketsDropped < 1 || st.PacketsSent != 1 {
+		t.Fatalf("unexpected stats after transient error: %+v", st)
+	}
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- router.Close()
+	}()
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("router.Close: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("router.Close deadlocked")
+	}
 }

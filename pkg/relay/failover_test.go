@@ -297,3 +297,51 @@ func TestRelayPoolProbeRecoveryAfterCooldown(t *testing.T) {
 		return st.HealthyCount == 2 && st.Relays[0].Healthy && st.Relays[0].ConsecutiveFailures == 0
 	})
 }
+
+func TestRelayPoolConcurrentStartGuard(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	srv := NewServer("127.0.0.1:0")
+	if err := srv.Start(ctx); err != nil {
+		t.Fatalf("start relay: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	priv, id := genTestIdentity(t)
+	pool, err := NewRelayPool(PoolConfig{
+		Addrs:        []string{srv.Addr()},
+		PrivateKey:   priv,
+		LocalID:      id,
+		ProbeTimeout: time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewRelayPool: %v", err)
+	}
+	defer func() { _ = pool.Close() }()
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- pool.Start(ctx)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+
+	okCount := 0
+	errCount := 0
+	for err := range errs {
+		if err == nil {
+			okCount++
+		} else {
+			errCount++
+		}
+	}
+	if okCount != 1 || errCount != 1 {
+		t.Fatalf("expected exactly 1 success and 1 already-started error, got ok=%d err=%d", okCount, errCount)
+	}
+}

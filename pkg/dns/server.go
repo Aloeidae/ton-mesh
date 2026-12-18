@@ -36,12 +36,17 @@ const (
 
 	dnsHeaderSize         = 12
 	maxDNSPacketSize      = 4096
+	maxDNSNameWireLen     = 255
 	defaultRecordTTL      = 30
 	defaultUpstreamTime   = 3 * time.Second
 	maxCompressionPointer = 16
+	defaultMaxDNSWorkers  = 64
 )
 
-var ErrMalformedPacket = errors.New("malformed dns packet")
+var (
+	ErrMalformedPacket = errors.New("malformed dns packet")
+	meshReversePrefix  = netip.MustParsePrefix("10.69.0.0/16")
+)
 
 type DNSHeader struct {
 	ID      uint16
@@ -158,6 +163,7 @@ func (s *LocalDNSServer) ServeConn(ctx context.Context, conn net.PacketConn) err
 	s.mu.Unlock()
 
 	buf := make([]byte, maxDNSPacketSize)
+	sem := make(chan struct{}, defaultMaxDNSWorkers)
 	for {
 		n, remoteAddr, err := conn.ReadFrom(buf)
 		if err != nil {
@@ -167,13 +173,18 @@ func (s *LocalDNSServer) ServeConn(ctx context.Context, conn net.PacketConn) err
 			return err
 		}
 		req := append([]byte(nil), buf[:n]...)
-		go func(pkt []byte, dst net.Addr) {
-			resp, err := s.HandleQuery(ctx, pkt)
-			if err != nil || len(resp) == 0 {
-				return
-			}
-			_, _ = conn.WriteTo(resp, dst)
-		}(req, remoteAddr)
+		select {
+		case sem <- struct{}{}:
+			go func(pkt []byte, dst net.Addr) {
+				defer func() { <-sem }()
+				resp, err := s.HandleQuery(ctx, pkt)
+				if err != nil || len(resp) == 0 {
+					return
+				}
+				_, _ = conn.WriteTo(resp, dst)
+			}(req, remoteAddr)
+		default:
+		}
 	}
 }
 
@@ -198,7 +209,15 @@ func (s *LocalDNSServer) Close() error {
 }
 
 func (s *LocalDNSServer) HandleQuery(ctx context.Context, req []byte) ([]byte, error) {
-	msg, qEndOffset, err := parseDNSQuery(req)
+	if len(req) >= dnsHeaderSize {
+		flags := binary.BigEndian.Uint16(req[2:4])
+		opcode := (flags >> 11) & 0x0f
+		if flags&flagQR != 0 || opcode != 0 {
+			return nil, nil
+		}
+	}
+
+	msg, _, err := parseDNSQuery(req)
 	if err != nil {
 		if len(req) >= dnsHeaderSize {
 			id := binary.BigEndian.Uint16(req[0:2])
@@ -214,38 +233,46 @@ func (s *LocalDNSServer) HandleQuery(ctx context.Context, req []byte) ([]byte, e
 	}
 
 	q := msg.Questions[0]
-	rawQuestion := req[dnsHeaderSize:qEndOffset]
+	encodedQ, err := encodeQuestion(q.Name, q.Type, q.Class)
+	if err != nil {
+		return buildEmptyResponse(msg.Header.ID, flagQR|rd|RCodeFormatError), nil
+	}
 	qname := NormalizeFQDN(q.Name)
 
 	if q.Type == TypePTR && q.Class == ClassIN {
-		if ip, ok := ParseReverseIPv4(qname); ok && s.resolver != nil {
+		ip, ok := ParseReverseIPv4(qname)
+		if ok && s.resolver != nil {
 			if _, fqdn, err := s.resolver.ResolveIP(ctx, ip); err == nil && fqdn != "" {
 				rdata, encErr := EncodeDomainName(fqdn)
 				if encErr == nil {
-					return buildSingleAnswerResponse(msg.Header.ID, rd, rawQuestion, TypePTR, ClassIN, s.recordTTL, rdata), nil
+					return buildSingleAnswerResponse(msg.Header.ID, rd, encodedQ, TypePTR, ClassIN, s.recordTTL, rdata), nil
 				}
 			}
 		}
+		// Never leak mesh subnet reverse lookups to public upstream DNS.
+		if ok && meshReversePrefix.Contains(ip) {
+			return buildQuestionOnlyResponse(msg.Header.ID, flagQR|flagAA|rd|RCodeNameError, encodedQ), nil
+		}
 		if s.upstreamAddr != "" {
-			if resp, err := s.forwardUpstream(ctx, req); err == nil {
+			resp, err := s.forwardUpstream(ctx, req)
+			if err == nil {
 				return resp, nil
 			}
+			return buildQuestionOnlyResponse(msg.Header.ID, flagQR|rd|RCodeServerFailure, encodedQ), nil
 		}
-		return buildQuestionOnlyResponse(msg.Header.ID, flagQR|flagAA|rd|RCodeNameError, rawQuestion), nil
+		return buildQuestionOnlyResponse(msg.Header.ID, flagQR|flagAA|rd|RCodeNameError, encodedQ), nil
 	}
 
-	if q.Class == ClassIN && (q.Type == TypeA || q.Type == TypeAAAA || q.Type == TypeANY) && s.resolver != nil {
+	if q.Class == ClassIN && s.resolver != nil {
 		_, ip, err := s.resolver.ResolveName(ctx, qname)
 		if err == nil && ip.IsValid() {
 			v4 := ip.Unmap()
-			if q.Type == TypeAAAA {
-				// IPv4-only host: return NOERROR with 0 answers per RFC 4074.
-				return buildQuestionOnlyResponse(msg.Header.ID, flagQR|flagAA|rd|RCodeNoError, rawQuestion), nil
-			}
-			if v4.Is4() {
+			if (q.Type == TypeA || q.Type == TypeANY) && v4.Is4() {
 				b := v4.As4()
-				return buildSingleAnswerResponse(msg.Header.ID, rd, rawQuestion, TypeA, ClassIN, s.recordTTL, b[:]), nil
+				return buildSingleAnswerResponse(msg.Header.ID, rd, encodedQ, TypeA, ClassIN, s.recordTTL, b[:]), nil
 			}
+			// Name exists but has no records for this RR type (NODATA per RFC 4074).
+			return buildQuestionOnlyResponse(msg.Header.ID, flagQR|flagAA|rd|RCodeNoError, encodedQ), nil
 		}
 	}
 
@@ -255,10 +282,10 @@ func (s *LocalDNSServer) HandleQuery(ctx context.Context, req []byte) ([]byte, e
 		if err == nil {
 			return resp, nil
 		}
-		return buildQuestionOnlyResponse(msg.Header.ID, flagQR|rd|RCodeServerFailure, rawQuestion), nil
+		return buildQuestionOnlyResponse(msg.Header.ID, flagQR|rd|RCodeServerFailure, encodedQ), nil
 	}
 
-	return buildQuestionOnlyResponse(msg.Header.ID, flagQR|flagAA|rd|RCodeNameError, rawQuestion), nil
+	return buildQuestionOnlyResponse(msg.Header.ID, flagQR|flagAA|rd|RCodeNameError, encodedQ), nil
 }
 
 func (s *LocalDNSServer) forwardUpstream(ctx context.Context, req []byte) ([]byte, error) {
@@ -332,6 +359,7 @@ func DecodeDomainName(pkt []byte, offset int) (string, int, error) {
 		pos     = offset
 		nextPos = -1
 		jumps   = 0
+		wireLen = 0
 	)
 	for {
 		if pos >= len(pkt) {
@@ -339,6 +367,10 @@ func DecodeDomainName(pkt []byte, offset int) (string, int, error) {
 		}
 		length := int(pkt[pos])
 		if length == 0 {
+			wireLen++
+			if wireLen > maxDNSNameWireLen {
+				return "", 0, ErrMalformedPacket
+			}
 			if nextPos < 0 {
 				nextPos = pos + 1
 			}
@@ -349,7 +381,7 @@ func DecodeDomainName(pkt []byte, offset int) (string, int, error) {
 				return "", 0, ErrMalformedPacket
 			}
 			ptr := int(binary.BigEndian.Uint16(pkt[pos:pos+2]) & 0x3fff)
-			if ptr >= len(pkt) {
+			if ptr < dnsHeaderSize || ptr >= pos {
 				return "", 0, ErrMalformedPacket
 			}
 			if nextPos < 0 {
@@ -365,6 +397,10 @@ func DecodeDomainName(pkt []byte, offset int) (string, int, error) {
 		if length&0xc0 != 0 {
 			return "", 0, ErrMalformedPacket
 		}
+		wireLen += 1 + length
+		if wireLen >= maxDNSNameWireLen {
+			return "", 0, ErrMalformedPacket
+		}
 		pos++
 		if pos+length > len(pkt) {
 			return "", 0, ErrMalformedPacket
@@ -373,6 +409,19 @@ func DecodeDomainName(pkt []byte, offset int) (string, int, error) {
 		pos += length
 	}
 	return strings.Join(labels, "."), nextPos, nil
+}
+
+func encodeQuestion(name string, qtype, qclass uint16) ([]byte, error) {
+	qname, err := EncodeDomainName(name)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]byte, len(qname)+4)
+	copy(out, qname)
+	off := len(qname)
+	binary.BigEndian.PutUint16(out[off:off+2], qtype)
+	binary.BigEndian.PutUint16(out[off+2:off+4], qclass)
+	return out, nil
 }
 
 func ParseDNSMessage(pkt []byte) (*DNSMessage, error) {

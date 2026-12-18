@@ -198,6 +198,7 @@ type Daemon struct {
 	knownPeers  map[types.ADNLID]*discoveredPeer
 	cleanups    []func()
 
+	starting  bool
 	started   bool
 	closed    bool
 	startedAt time.Time
@@ -416,9 +417,32 @@ func New(cfg *config.Config, opts ...Option) (*Daemon, error) {
 }
 
 func (d *Daemon) initTransportAndRouter() error {
-	if d.node != nil {
-		if d.tunDev != nil && d.tunRouter == nil {
-			d.tunRouter = tun.NewRouter(d.tunDev, d.resolver, d.node.SendPacket)
+	d.mu.RLock()
+	if d.closed {
+		d.mu.RUnlock()
+		return errors.New("daemon: closed")
+	}
+	existingNode := d.node
+	tunDev := d.tunDev
+	existingRouter := d.tunRouter
+	existingPool := d.relayPool
+	aclProv := d.aclProvider
+	discProv := d.discovery
+	d.mu.RUnlock()
+
+	if existingNode != nil {
+		if tunDev != nil && existingRouter == nil {
+			router := tun.NewRouter(tunDev, d.resolver, existingNode.SendPacket)
+			d.mu.Lock()
+			if d.closed {
+				d.mu.Unlock()
+				_ = router.Close()
+				return errors.New("daemon: closed")
+			}
+			if d.tunRouter == nil {
+				d.tunRouter = router
+			}
+			d.mu.Unlock()
 		}
 		return nil
 	}
@@ -432,8 +456,11 @@ func (d *Daemon) initTransportAndRouter() error {
 		}
 	}
 
-	if len(d.cfg.Relays) > 0 && d.relayPool == nil {
-		pool, err := relay.NewRelayPool(relay.PoolConfig{
+	pool := existingPool
+	var createdPool *relay.RelayPool
+	if len(d.cfg.Relays) > 0 && pool == nil {
+		var err error
+		pool, err = relay.NewRelayPool(relay.PoolConfig{
 			Addrs:         d.cfg.Relays,
 			PrivateKey:    d.id.PrivateKey,
 			LocalID:       d.id.ADNLID,
@@ -443,7 +470,7 @@ func (d *Daemon) initTransportAndRouter() error {
 		if err != nil {
 			return fmt.Errorf("daemon: init relay pool: %w", err)
 		}
-		d.relayPool = pool
+		createdPool = pool
 	}
 
 	node, err := transport.NewNode(transport.NodeConfig{
@@ -452,22 +479,46 @@ func (d *Daemon) initTransportAndRouter() error {
 		Transport:          d.cfg.Transport,
 		EnablePQC:          d.cfg.EnablePQC,
 		ListenAddr:         d.cfg.ListenAddr,
-		ACL:                d.aclProvider,
+		ACL:                aclProv,
 		DeviceCert:         d.deviceCert,
-		Discovery:          d.discovery,
+		Discovery:          discProv,
 		RelayAddrs:         d.cfg.Relays,
-		RelayPool:          d.relayPool,
+		RelayPool:          pool,
 		AllowedTargetCheck: buildAllowedTargetCheck(d.cfg.AllowedLocalTargets),
 		PacketHandler:      pktHandler,
 	})
 	if err != nil {
+		if createdPool != nil {
+			_ = createdPool.Close()
+		}
 		return fmt.Errorf("daemon: init transport node: %w", err)
 	}
-	d.node = node
 
-	if d.tunDev != nil {
-		d.tunRouter = tun.NewRouter(d.tunDev, d.resolver, d.node.SendPacket)
+	var router *tun.Router
+	if tunDev != nil {
+		router = tun.NewRouter(tunDev, d.resolver, node.SendPacket)
 	}
+
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		if router != nil {
+			_ = router.Close()
+		}
+		_ = node.Close()
+		if createdPool != nil {
+			_ = createdPool.Close()
+		}
+		return errors.New("daemon: closed")
+	}
+	if createdPool != nil {
+		d.relayPool = createdPool
+	}
+	d.node = node
+	if router != nil {
+		d.tunRouter = router
+	}
+	d.mu.Unlock()
 	return nil
 }
 
@@ -491,7 +542,7 @@ func (d *Daemon) handleRelayFailover(from, to string) {
 
 func (d *Daemon) Start(ctx context.Context) error {
 	d.mu.Lock()
-	if d.started {
+	if d.started || d.starting {
 		d.mu.Unlock()
 		return errors.New("daemon: already started")
 	}
@@ -499,35 +550,46 @@ func (d *Daemon) Start(ctx context.Context) error {
 		d.mu.Unlock()
 		return errors.New("daemon: closed")
 	}
+	d.starting = true
 	runCtx, cancel := context.WithCancel(ctx)
 	d.runCtx = runCtx
 	d.cancel = cancel
+	tunDev := d.tunDev
 	d.mu.Unlock()
 
 	fail := func(err error) error {
+		d.mu.Lock()
+		d.starting = false
+		d.mu.Unlock()
 		_ = d.Close()
 		return err
 	}
 
-	if d.tunDev == nil && d.cfg.TUN.Enabled {
+	if tunDev == nil && d.cfg.TUN.Enabled {
 		dev, err := tun.OpenOSDevice(d.cfg.TUN.Name, d.cfg.TUN.MTU)
 		if err != nil {
 			return fail(fmt.Errorf("daemon: open os tun: %w", err))
 		}
 		d.mu.Lock()
+		if d.closed {
+			d.mu.Unlock()
+			_ = dev.Close()
+			return fail(errors.New("daemon: closed"))
+		}
 		d.tunDev = dev
 		d.cleanups = append(d.cleanups, func() { _ = dev.Close() })
+		tunDev = dev
 		d.mu.Unlock()
 	}
 
-	if d.tunDev != nil && d.cfg.TUN.AutoConfigure {
+	if tunDev != nil && d.cfg.TUN.AutoConfigure {
 		if err := d.configureTUN(tun.InterfaceConfig{
-			Name:       d.tunDev.Name(),
+			Name:       tunDev.Name(),
 			LocalIP:    d.id.MeshIP.String(),
 			SubnetCIDR: d.cfg.TUN.SubnetCIDR,
-			MTU:        d.tunDev.MTU(),
+			MTU:        tunDev.MTU(),
 		}); err != nil {
-			return fail(fmt.Errorf("daemon: auto-configure tun %s: %w", d.tunDev.Name(), err))
+			return fail(fmt.Errorf("daemon: auto-configure tun %s: %w", tunDev.Name(), err))
 		}
 	}
 
@@ -538,12 +600,17 @@ func (d *Daemon) Start(ctx context.Context) error {
 		return fail(err)
 	}
 
-	if err := d.node.Start(runCtx); err != nil {
+	d.mu.RLock()
+	node := d.node
+	tunRouter := d.tunRouter
+	d.mu.RUnlock()
+
+	if err := node.Start(runCtx); err != nil {
 		return fail(fmt.Errorf("daemon: start transport: %w", err))
 	}
 
-	if d.tunRouter != nil {
-		if err := d.tunRouter.Start(runCtx); err != nil {
+	if tunRouter != nil {
+		if err := tunRouter.Start(runCtx); err != nil {
 			return fail(fmt.Errorf("daemon: start tun router: %w", err))
 		}
 	}
@@ -558,26 +625,41 @@ func (d *Daemon) Start(ctx context.Context) error {
 			return fail(fmt.Errorf("daemon: start dns server: %w", err))
 		}
 		d.mu.Lock()
+		if d.closed {
+			d.mu.Unlock()
+			_ = dnsSrv.Close()
+			return fail(errors.New("daemon: closed"))
+		}
 		d.dnsServer = dnsSrv
 		d.mu.Unlock()
 	}
 
 	if addr := strings.TrimSpace(d.cfg.SOCKS5Addr); addr != "" {
-		s5 := proxy.NewSOCKS5Server(addr, d.resolver, d.node)
+		s5 := proxy.NewSOCKS5Server(addr, d.resolver, node)
 		if err := s5.Start(runCtx); err != nil {
 			return fail(fmt.Errorf("daemon: start socks5 server: %w", err))
 		}
 		d.mu.Lock()
+		if d.closed {
+			d.mu.Unlock()
+			_ = s5.Close()
+			return fail(errors.New("daemon: closed"))
+		}
 		d.socks5 = s5
 		d.mu.Unlock()
 	}
 
 	if len(d.cfg.Forwards) > 0 {
-		fwd := proxy.NewTCPForwarder(d.cfg.Forwards, d.resolver, d.node)
+		fwd := proxy.NewTCPForwarder(d.cfg.Forwards, d.resolver, node)
 		if err := fwd.Start(runCtx); err != nil {
 			return fail(fmt.Errorf("daemon: start tcp forwarder: %w", err))
 		}
 		d.mu.Lock()
+		if d.closed {
+			d.mu.Unlock()
+			_ = fwd.Close()
+			return fail(errors.New("daemon: closed"))
+		}
 		d.forwarder = fwd
 		d.mu.Unlock()
 	}
@@ -589,9 +671,37 @@ func (d *Daemon) Start(ctx context.Context) error {
 	}
 
 	d.mu.Lock()
+	if d.closed {
+		d.starting = false
+		d.mu.Unlock()
+		return errors.New("daemon: closed")
+	}
+	d.starting = false
 	d.started = true
 	d.startedAt = time.Now().UTC()
+	d.wg.Add(4)
 	d.mu.Unlock()
+
+	go func() {
+		defer d.wg.Done()
+		<-runCtx.Done()
+		_ = d.closeInternal(false)
+	}()
+
+	go func() {
+		defer d.wg.Done()
+		d.announceLoop(runCtx)
+	}()
+
+	go func() {
+		defer d.wg.Done()
+		d.discoverLoop(runCtx)
+	}()
+
+	go func() {
+		defer d.wg.Done()
+		d.aclEnforceLoop(runCtx)
+	}()
 
 	if err := d.AnnounceNow(runCtx); err != nil {
 		d.logger.Printf("initial announce warning: %v", err)
@@ -599,31 +709,6 @@ func (d *Daemon) Start(ctx context.Context) error {
 	if err := d.DiscoverNow(runCtx); err != nil {
 		d.logger.Printf("initial discovery warning: %v", err)
 	}
-
-	d.wg.Add(1)
-	go func() {
-		defer d.wg.Done()
-		<-runCtx.Done()
-		_ = d.closeInternal(false)
-	}()
-
-	d.wg.Add(1)
-	go func() {
-		defer d.wg.Done()
-		d.announceLoop(runCtx)
-	}()
-
-	d.wg.Add(1)
-	go func() {
-		defer d.wg.Done()
-		d.discoverLoop(runCtx)
-	}()
-
-	d.wg.Add(1)
-	go func() {
-		defer d.wg.Done()
-		d.aclEnforceLoop(runCtx)
-	}()
 
 	return nil
 }
@@ -682,12 +767,22 @@ func (d *Daemon) initNetworkProviders(ctx context.Context) error {
 	if needDisc {
 		mode := strings.ToLower(strings.TrimSpace(d.cfg.Discovery.Mode))
 		if mode == config.DiscoveryModeTONDHT {
-			target, _ := config.ResolveTONGlobalConfig(d.cfg.ACL.TONNetwork)
+			target, isFile := config.ResolveTONGlobalConfig(d.cfg.ACL.TONNetwork)
+			if isFile {
+				return fmt.Errorf("daemon: ton-dht discovery does not support local global config file %q (use mainnet, testnet, or an http/https URL)", target)
+			}
 			dhtDisc, closeFn, err := discovery.ConnectTONDHT(ctx, d.id.PrivateKey, target, "")
 			if err != nil {
 				return fmt.Errorf("daemon: connect TON DHT discovery: %w", err)
 			}
 			d.mu.Lock()
+			if d.closed {
+				d.mu.Unlock()
+				if closeFn != nil {
+					closeFn()
+				}
+				return errors.New("daemon: closed")
+			}
 			d.discovery = dhtDisc
 			if closeFn != nil {
 				d.cleanups = append(d.cleanups, closeFn)
@@ -841,11 +936,15 @@ func (d *Daemon) DiscoverNow(ctx context.Context) error {
 		if rec == nil || rec.ADNLID == d.id.ADNLID {
 			continue
 		}
+		if rec.MeshID != d.meshID {
+			continue
+		}
 		if err := identity.VerifyAnnouncement(rec, now); err != nil {
 			continue
 		}
 
 		var aclPeer *types.PeerInfo
+		registerDNS := true
 		if aclProv != nil {
 			dec, err := aclProv.IsAuthorized(ctx, rec.ADNLID)
 			if err != nil || dec == nil || (!dec.Allowed && !dec.NeedsCert) {
@@ -856,20 +955,22 @@ func (d *Daemon) DiscoverNow(ctx context.Context) error {
 				continue
 			}
 			aclPeer = dec.Peer
+			if !dec.Allowed {
+				registerDNS = false
+				d.resolver.UnregisterByADNL(rec.ADNLID)
+			}
 		}
 
-		name := strings.TrimSpace(rec.Name)
-		if name == "" && aclPeer != nil {
+		var name string
+		if aclPeer != nil {
 			name = strings.TrimSpace(aclPeer.Name)
+		}
+		if name == "" {
+			name = strings.TrimSpace(rec.Name)
 		}
 
 		var meshIP netip.Addr
-		if rec.MeshIP != "" {
-			if parsed, err := netip.ParseAddr(rec.MeshIP); err == nil {
-				meshIP = parsed
-			}
-		}
-		if !meshIP.IsValid() && aclPeer != nil && aclPeer.MeshIP.IsValid() {
+		if aclPeer != nil && aclPeer.MeshIP.IsValid() {
 			meshIP = aclPeer.MeshIP
 		}
 		if !meshIP.IsValid() {
@@ -889,7 +990,7 @@ func (d *Daemon) DiscoverNow(ctx context.Context) error {
 		d.knownPeers[rec.ADNLID] = dp
 		d.mu.Unlock()
 
-		if name != "" {
+		if registerDNS && name != "" {
 			_ = d.resolver.Register(name, rec.ADNLID, meshIP)
 		}
 	}
@@ -929,6 +1030,8 @@ func (d *Daemon) EnforceACLNow(ctx context.Context) error {
 				d.mu.Lock()
 				delete(d.knownPeers, id)
 				d.mu.Unlock()
+				d.resolver.UnregisterByADNL(id)
+			} else if !dec.Allowed {
 				d.resolver.UnregisterByADNL(id)
 			}
 		}
@@ -1047,25 +1150,84 @@ func nonLoopbackIPv4s() []string {
 	return out
 }
 
-func buildAllowedTargetCheck(prefixes []string) func(string) bool {
-	var clean []string
-	for _, p := range prefixes {
-		p = strings.TrimSpace(p)
-		if p != "" {
-			clean = append(clean, p)
+type allowedTargetRule struct {
+	wildcard bool
+	prefix   netip.Prefix
+	hasPfx   bool
+	host     string
+	hostIP   netip.Addr
+	port     string
+}
+
+func buildAllowedTargetCheck(patterns []string) func(string) bool {
+	var rules []allowedTargetRule
+	for _, raw := range patterns {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			continue
 		}
+		if p == "*" {
+			rules = append(rules, allowedTargetRule{wildcard: true})
+			continue
+		}
+		if pfx, err := netip.ParsePrefix(p); err == nil {
+			rules = append(rules, allowedTargetRule{prefix: pfx, hasPfx: true})
+			continue
+		}
+
+		var host, port string
+		if h, pt, err := net.SplitHostPort(p); err == nil {
+			host = strings.TrimSpace(h)
+			port = strings.TrimSpace(pt)
+		} else {
+			host = strings.TrimPrefix(strings.TrimSuffix(p, "]"), "[")
+		}
+		if host == "" {
+			continue
+		}
+		r := allowedTargetRule{
+			host: strings.ToLower(host),
+			port: port,
+		}
+		if ip, err := netip.ParseAddr(host); err == nil {
+			r.hostIP = ip.Unmap()
+		}
+		rules = append(rules, r)
 	}
-	if len(clean) == 0 {
+	if len(rules) == 0 {
 		return nil // nil falls back to loopback-only default
 	}
-	return func(addr string) bool {
-		lowerAddr := strings.ToLower(strings.TrimSpace(addr))
-		for _, p := range clean {
-			if p == "*" {
+	return func(targetAddr string) bool {
+		host, port, err := net.SplitHostPort(strings.TrimSpace(targetAddr))
+		if err != nil || host == "" || port == "" {
+			return false
+		}
+		lowerHost := strings.ToLower(host)
+		targetIP, ipErr := netip.ParseAddr(host)
+		if ipErr == nil {
+			targetIP = targetIP.Unmap()
+		}
+
+		for _, r := range rules {
+			if r.wildcard {
 				return true
 			}
-			lowerP := strings.ToLower(p)
-			if lowerAddr == lowerP || strings.HasPrefix(lowerAddr, lowerP) {
+			if r.hasPfx {
+				if ipErr == nil && r.prefix.Contains(targetIP) {
+					return true
+				}
+				continue
+			}
+			if r.port != "" && r.port != port {
+				continue
+			}
+			if r.hostIP.IsValid() {
+				if ipErr == nil && r.hostIP == targetIP {
+					return true
+				}
+				continue
+			}
+			if lowerHost == r.host {
 				return true
 			}
 		}

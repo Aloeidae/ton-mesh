@@ -382,3 +382,38 @@ func TestConfigTUNSettingsAndValidation(t *testing.T) {
 		t.Fatal("expected error for invalid tun.mtu")
 	}
 }
+
+func TestConfigLoadRejectsUnknownFields(t *testing.T) {
+	yamlDoc := `
+mesh_name: strict.ton
+node_name: n1.strict.ton
+unknown_typo_field: true
+acl:
+  mode: open
+discovery:
+  mode: memory
+`
+	path := filepath.Join(t.TempDir(), "unknown.yaml")
+	if err := os.WriteFile(path, []byte(yamlDoc), 0o600); err != nil {
+		t.Fatalf("write yaml: %v", err)
+	}
+	if _, err := Load(path); err == nil {
+		t.Fatalf("expected Load to reject unknown YAML field")
+	}
+}
+
+func TestConfigSaveAtomicLeavesNoTempFiles(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "ton-mesh.yaml")
+	cfg := DefaultConfig("n1.mesh.ton", "mesh.ton")
+	if err := Save(path, cfg); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "ton-mesh.yaml" {
+		t.Fatalf("unexpected files in config dir after Save: %v", entries)
+	}
+}

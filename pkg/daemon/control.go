@@ -4,10 +4,13 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -26,6 +29,11 @@ type apiError struct {
 }
 
 func (d *Daemon) startControlAPI(ctx context.Context, listenAddr string) error {
+	loopbackOnly := isLoopbackControlAddr(listenAddr)
+	if !loopbackOnly && strings.TrimSpace(os.Getenv("TON_MESH_CONTROL_TOKEN")) == "" {
+		return errors.New("TON_MESH_CONTROL_TOKEN is required when control_addr is bound to a non-loopback address")
+	}
+
 	var lc net.ListenConfig
 	ln, err := lc.Listen(ctx, "tcp", listenAddr)
 	if err != nil {
@@ -40,22 +48,83 @@ func (d *Daemon) startControlAPI(ctx context.Context, listenAddr string) error {
 	mux.HandleFunc("/v1/ping", d.withControlAuth(d.handlePing))
 
 	srv := &http.Server{
-		Handler:           mux,
+		Handler:           withControlSecurity(mux, loopbackOnly),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
 	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		_ = ln.Close()
+		return errors.New("daemon: closed")
+	}
 	d.ctrlLn = ln
 	d.ctrlServer = srv
+	d.wg.Add(1)
 	d.mu.Unlock()
 
-	d.wg.Add(1)
 	go func() {
 		defer d.wg.Done()
 		_ = srv.Serve(ln)
 	}()
 
 	return nil
+}
+
+func isLoopbackControlAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return false
+	}
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.IsLoopback()
+}
+
+func isAllowedLoopbackHost(hostHeader string) bool {
+	if hostHeader == "" {
+		return false
+	}
+	host := hostHeader
+	if h, port, err := net.SplitHostPort(hostHeader); err == nil {
+		if port == "" {
+			return false
+		}
+		for i := 0; i < len(port); i++ {
+			if port[i] < '0' || port[i] > '9' {
+				return false
+			}
+		}
+		host = h
+	} else if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	return strings.EqualFold(host, "localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+func withControlSecurity(next http.Handler, loopbackOnly bool) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if loopbackOnly && !isAllowedLoopbackHost(r.Host) {
+			writeAPIError(w, http.StatusForbidden, "forbidden host")
+			return
+		}
+		if r.Method == http.MethodPost {
+			if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+				writeAPIError(w, http.StatusForbidden, "cross-site request blocked")
+				return
+			}
+			if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+				u, err := url.Parse(origin)
+				if err != nil || u.Host == "" || !strings.EqualFold(u.Host, r.Host) {
+					writeAPIError(w, http.StatusForbidden, "cross-origin request blocked")
+					return
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (d *Daemon) handleHealthz(w http.ResponseWriter, r *http.Request) {
@@ -145,8 +214,8 @@ func (d *Daemon) withControlAuth(next http.HandlerFunc) http.HandlerFunc {
 			next(w, r)
 			return
 		}
-		got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-		if subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
+		got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if !ok || subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
 			writeAPIError(w, http.StatusUnauthorized, "unauthorized")
 			return
 		}

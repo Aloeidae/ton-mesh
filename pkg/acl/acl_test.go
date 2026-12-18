@@ -38,34 +38,38 @@ type mockOnChainNFT struct {
 }
 
 type mockTONClient struct {
-	mu             sync.Mutex
-	peers          map[string]*mockOnChainPeer
-	nfts           map[string]*mockOnChainNFT
-	wallets        map[string]ed25519.PublicKey
-	mcErr          error
-	getPeerErr     error
-	isAuthErr      error
-	getMeshErr     error
-	getNFTErr      error
-	getPubKeyErr   error
-	getPeerCalls   int
-	isAuthCalls    int
-	getMeshCalls   int
-	getNFTCalls    int
-	getPubKeyCalls int
-	mcCalls        int
-	malformed      bool
-	openMode       bool
-	meshMode       uint8
-	meshModeSet    bool
-	nftCollection  *address.Address
+	mu              sync.Mutex
+	peers           map[string]*mockOnChainPeer
+	nfts            map[string]*mockOnChainNFT
+	collectionItems map[string]*address.Address
+	wallets         map[string]ed25519.PublicKey
+	mcErr           error
+	getPeerErr      error
+	isAuthErr       error
+	getMeshErr      error
+	getNFTErr       error
+	getNFTAddrErr   error
+	getPubKeyErr    error
+	getPeerCalls    int
+	isAuthCalls     int
+	getMeshCalls    int
+	getNFTCalls     int
+	getNFTAddrCalls int
+	getPubKeyCalls  int
+	mcCalls         int
+	malformed       bool
+	openMode        bool
+	meshMode        uint8
+	meshModeSet     bool
+	nftCollection   *address.Address
 }
 
 func newMockTONClient() *mockTONClient {
 	return &mockTONClient{
-		peers:   make(map[string]*mockOnChainPeer),
-		nfts:    make(map[string]*mockOnChainNFT),
-		wallets: make(map[string]ed25519.PublicKey),
+		peers:           make(map[string]*mockOnChainPeer),
+		nfts:            make(map[string]*mockOnChainNFT),
+		collectionItems: make(map[string]*address.Address),
+		wallets:         make(map[string]ed25519.PublicKey),
 	}
 }
 
@@ -84,6 +88,19 @@ func (m *mockTONClient) setPeer(id types.ADNLID, p *mockOnChainPeer) {
 func (m *mockTONClient) setNFT(itemAddr *address.Address, nft *mockOnChainNFT) {
 	m.mu.Lock()
 	m.nfts[itemAddr.StringRaw()] = nft
+	if nft != nil && nft.collection != nil {
+		key := nft.collection.StringRaw() + ":" + big.NewInt(nft.index).String()
+		if _, exists := m.collectionItems[key]; !exists {
+			m.collectionItems[key] = itemAddr.Copy()
+		}
+	}
+	m.mu.Unlock()
+}
+
+func (m *mockTONClient) setCollectionItem(collectionAddr *address.Address, index int64, itemAddr *address.Address) {
+	m.mu.Lock()
+	key := collectionAddr.StringRaw() + ":" + big.NewInt(index).String()
+	m.collectionItems[key] = itemAddr.Copy()
 	m.mu.Unlock()
 }
 
@@ -212,6 +229,19 @@ func (m *mockTONClient) RunGetMethod(ctx context.Context, blockInfo *ton.BlockID
 			addrSlice(nft.owner),
 			content,
 		}), nil
+
+	case GetterGetNFTAddressByIndex:
+		m.getNFTAddrCalls++
+		if m.getNFTAddrErr != nil {
+			return nil, m.getNFTAddrErr
+		}
+		idx := params[0].(*big.Int)
+		key := addr.StringRaw() + ":" + idx.String()
+		itemAddr, ok := m.collectionItems[key]
+		if !ok {
+			return ton.NewExecutionResult([]any{addrSlice(address.NewAddressNone())}), nil
+		}
+		return ton.NewExecutionResult([]any{addrSlice(itemAddr)}), nil
 
 	case GetterGetPublicKey:
 		m.getPubKeyCalls++
@@ -1015,5 +1045,153 @@ func TestTONContractACLZeroYAMLDeviceCert(t *testing.T) {
 	decTransferred, err := tonACL.AuthorizeWithCert(ctx, bobLaptop.ADNLID, tonProofCert)
 	if err != nil || decTransferred.Allowed {
 		t.Fatalf("expected Bob denied after NFT transfer + cache expiry, got dec=%+v err=%v", decTransferred, err)
+	}
+}
+
+func TestTONContractACLNFTAddressSpoofingRejected(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	contractAddr := makeTestTONAddr(0x09)
+	collectionAddr := makeTestTONAddr(0x19)
+	realItem := makeTestTONAddr(0x39)
+	fakeItem := makeTestTONAddr(0x3a)
+	attackerWallet := makeTestTONAddr(0x29)
+	attackerPub, attackerPriv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	attackerPeer, _ := identity.Generate()
+
+	mock := newMockTONClient()
+	mock.meshMode = MeshModeNFTGated
+	mock.meshModeSet = true
+	mock.nftCollection = collectionAddr
+	mock.setWalletPubKey(attackerWallet, attackerPub)
+	mock.setCollectionItem(collectionAddr, 42, realItem)
+	mock.setNFT(fakeItem, &mockOnChainNFT{
+		initialized: true,
+		index:       42,
+		collection:  collectionAddr,
+		owner:       attackerWallet,
+	})
+
+	tonACL, err := NewTONContractACL(TONContractACLConfig{
+		ContractAddress: contractAddr,
+		Client:          mock,
+		CacheTTL:        30 * time.Second,
+		Clock:           clock,
+	})
+	if err != nil {
+		t.Fatalf("NewTONContractACL: %v", err)
+	}
+
+	if _, err := tonACL.VerifyNFTOwnership(ctx, fakeItem.String(), collectionAddr.String(), attackerWallet.String()); !errors.Is(err, ErrNFTAddressMismatch) {
+		t.Fatalf("expected ErrNFTAddressMismatch for spoofed NFT item, got %v", err)
+	}
+
+	spoofCert, err := auth.SignDirectDeviceCert(
+		attackerPriv, attackerWallet.String(), contractAddr.String(),
+		attackerPeer.ADNLID, fakeItem.String(), now.Unix(), now.Add(time.Hour).Unix(),
+	)
+	if err != nil {
+		t.Fatalf("SignDirectDeviceCert: %v", err)
+	}
+	dec, err := tonACL.AuthorizeWithCert(ctx, attackerPeer.ADNLID, spoofCert)
+	if err != nil || dec.Allowed {
+		t.Fatalf("expected spoofed NFT cert denied, got dec=%+v err=%v", dec, err)
+	}
+
+	// RPC error on get_nft_address_by_index must fail closed.
+	mock.setCollectionItem(collectionAddr, 42, fakeItem)
+	mock.getNFTAddrErr = errors.New("liteserver timeout")
+	if _, err := tonACL.VerifyNFTOwnership(ctx, fakeItem.String(), collectionAddr.String(), attackerWallet.String()); err == nil {
+		t.Fatalf("expected RPC error from get_nft_address_by_index to fail closed")
+	}
+}
+
+type stubErrACL struct {
+	err error
+}
+
+func (s stubErrACL) IsAuthorized(_ context.Context, _ types.ADNLID) (*types.ACLDecision, error) {
+	return &types.ACLDecision{Allowed: false, Reason: "rpc error"}, s.err
+}
+func (s stubErrACL) ListPeers(_ context.Context) ([]*types.PeerInfo, error) { return nil, s.err }
+func (s stubErrACL) Sync(_ context.Context) error                           { return s.err }
+
+type stubNeedsCertACL struct {
+	needsCert bool
+}
+
+func (s stubNeedsCertACL) IsAuthorized(_ context.Context, _ types.ADNLID) (*types.ACLDecision, error) {
+	return &types.ACLDecision{Allowed: false, NeedsCert: s.needsCert, Reason: "deny"}, nil
+}
+func (s stubNeedsCertACL) ListPeers(_ context.Context) ([]*types.PeerInfo, error) { return nil, nil }
+func (s stubNeedsCertACL) Sync(_ context.Context) error                           { return nil }
+
+func TestCompositeACLFailClosedAndNeedsCertPreserved(t *testing.T) {
+	ctx := context.Background()
+	alice, _ := identity.Generate()
+
+	allowProv := NewStaticACL(WithPeers(&types.PeerInfo{ADNLID: alice.ADNLID, Name: "alice"}))
+	compErr := NewCompositeACL(allowProv, stubErrACL{err: errors.New("liteserver down")})
+	dec, err := compErr.IsAuthorized(ctx, alice.ADNLID)
+	if err == nil || dec.Allowed {
+		t.Fatalf("expected fail-closed on provider error in PolicyFirstAllow, got dec=%+v err=%v", dec, err)
+	}
+
+	compCert := NewCompositeACL(stubNeedsCertACL{needsCert: true}, stubNeedsCertACL{needsCert: false})
+	decCert, err := compCert.IsAuthorized(ctx, alice.ADNLID)
+	if err != nil || decCert.Allowed || !decCert.NeedsCert {
+		t.Fatalf("expected NeedsCert=true preserved across denies, got dec=%+v err=%v", decCert, err)
+	}
+}
+
+func TestTONContractACLSyncClearsCacheOnMasterchainErrorAndCloseFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	alice, _ := identity.Generate()
+
+	mock := newMockTONClient()
+	mock.setPeer(alice.ADNLID, &mockOnChainPeer{
+		pubkey: alice.PublicKey,
+		roles:  types.RoleMember,
+	})
+	tonACL, err := NewTONContractACL(TONContractACLConfig{
+		ContractAddress: makeTestTONAddr(0x0a),
+		Client:          mock,
+		CacheTTL:        30 * time.Second,
+		Clock:           func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewTONContractACL: %v", err)
+	}
+
+	dec, err := tonACL.IsAuthorized(ctx, alice.ADNLID)
+	if err != nil || !dec.Allowed {
+		t.Fatalf("expected alice allowed, got dec=%+v err=%v", dec, err)
+	}
+
+	// Masterchain error during Sync must clear cached entries so stale allows are not served.
+	mock.mcErr = errors.New("mc unavailable")
+	if err := tonACL.Sync(ctx); err == nil {
+		t.Fatalf("expected Sync to return masterchain error")
+	}
+	decAfterSyncErr, err := tonACL.IsAuthorized(ctx, alice.ADNLID)
+	if err == nil || decAfterSyncErr.Allowed {
+		t.Fatalf("expected cache cleared and fail-closed after Sync error, got dec=%+v err=%v", decAfterSyncErr, err)
+	}
+	mock.mcErr = nil
+
+	// Close must fail closed on all subsequent lookups.
+	tonACL.Close()
+	decClosed, err := tonACL.IsAuthorized(ctx, alice.ADNLID)
+	if !errors.Is(err, ErrACLClosed) || decClosed.Allowed {
+		t.Fatalf("expected ErrACLClosed after Close, got dec=%+v err=%v", decClosed, err)
+	}
+	if err := tonACL.Sync(ctx); !errors.Is(err, ErrACLClosed) {
+		t.Fatalf("expected Sync to return ErrACLClosed after Close, got %v", err)
 	}
 }

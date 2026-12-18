@@ -17,7 +17,9 @@ import (
 )
 
 const (
-	DefaultTONDNSCacheTTL = 60 * time.Second
+	DefaultTONDNSCacheTTL   = 60 * time.Second
+	defaultNegativeCacheTTL = 5 * time.Second
+	defaultMaxTONDNSCache   = 2048
 
 	// TEP-81 ADNL site category prefix.
 	categoryADNLSite uint64 = 0xad01
@@ -27,6 +29,7 @@ var (
 	ErrNotFound     = errors.New("dns record not found")
 	ErrInvalidName  = errors.New("invalid dns name")
 	ErrNoADNLRecord = errors.New("ton domain has no ADNL record")
+	ErrConflict     = errors.New("dns record owned by another ADNL ID")
 )
 
 func NormalizeFQDN(name string) string {
@@ -159,14 +162,16 @@ func WithClock(fn func() time.Time) ResolverOption {
 
 type cachedDNSRecord struct {
 	record    Record
+	negative  bool
 	expiresAt time.Time
 }
 
 type MeshResolver struct {
-	tonDNS        TONDNSBackend
-	defaultDomain string
-	cacheTTL      time.Duration
-	clock         func() time.Time
+	tonDNS          TONDNSBackend
+	defaultDomain   string
+	cacheTTL        time.Duration
+	maxCacheEntries int
+	clock           func() time.Time
 
 	mu      sync.RWMutex
 	byName  map[string]Record
@@ -180,13 +185,14 @@ var _ types.DNSResolver = (*MeshResolver)(nil)
 
 func NewMeshResolver(opts ...ResolverOption) *MeshResolver {
 	r := &MeshResolver{
-		cacheTTL: DefaultTONDNSCacheTTL,
-		clock:    time.Now,
-		byName:   make(map[string]Record),
-		byIP:     make(map[netip.Addr]Record),
-		byADNL:   make(map[types.ADNLID]Record),
-		tonByNm:  make(map[string]cachedDNSRecord),
-		tonByIP:  make(map[netip.Addr]cachedDNSRecord),
+		cacheTTL:        DefaultTONDNSCacheTTL,
+		maxCacheEntries: defaultMaxTONDNSCache,
+		clock:           time.Now,
+		byName:          make(map[string]Record),
+		byIP:            make(map[netip.Addr]Record),
+		byADNL:          make(map[types.ADNLID]Record),
+		tonByNm:         make(map[string]cachedDNSRecord),
+		tonByIP:         make(map[netip.Addr]cachedDNSRecord),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -218,6 +224,25 @@ func (r *MeshResolver) Register(fqdn string, id types.ADNLID, ip netip.Addr) err
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	if prev, ok := r.byName[norm]; ok && prev.ADNLID != id {
+		return fmt.Errorf("%w: %s", ErrConflict, norm)
+	}
+	if prev, ok := r.byIP[ip]; ok && prev.ADNLID != id {
+		return fmt.Errorf("%w: %s", ErrConflict, ip)
+	}
+
+	if prev, ok := r.byADNL[id]; ok {
+		if prev.FQDN != norm {
+			if cur, exists := r.byName[prev.FQDN]; exists && cur.ADNLID == id {
+				delete(r.byName, prev.FQDN)
+			}
+		}
+		if prev.MeshIP != ip {
+			if cur, exists := r.byIP[prev.MeshIP]; exists && cur.ADNLID == id {
+				delete(r.byIP, prev.MeshIP)
+			}
+		}
+	}
 	if prev, ok := r.byName[norm]; ok && prev.MeshIP != ip {
 		if cur, exists := r.byIP[prev.MeshIP]; exists && cur.FQDN == norm {
 			delete(r.byIP, prev.MeshIP)
@@ -314,6 +339,9 @@ func (r *MeshResolver) ResolveName(ctx context.Context, fqdn string) (types.ADNL
 	}
 	if cached, ok := r.tonByNm[targetDomain]; ok && now.Before(cached.expiresAt) {
 		r.mu.RUnlock()
+		if cached.negative {
+			return zero, netip.Addr{}, fmt.Errorf("%w: %s", ErrNotFound, targetDomain)
+		}
 		return cached.record.ADNLID, cached.record.MeshIP, nil
 	}
 	r.mu.RUnlock()
@@ -321,6 +349,19 @@ func (r *MeshResolver) ResolveName(ctx context.Context, fqdn string) (types.ADNL
 	if r.tonDNS != nil && strings.HasSuffix(targetDomain, ".ton") {
 		id, err := r.tonDNS.ResolveADNL(ctx, targetDomain)
 		if err != nil {
+			if errors.Is(err, ErrNotFound) || errors.Is(err, ErrNoADNLRecord) {
+				negTTL := defaultNegativeCacheTTL
+				if r.cacheTTL < negTTL {
+					negTTL = r.cacheTTL
+				}
+				r.mu.Lock()
+				r.evictTONCacheLocked(now)
+				r.tonByNm[targetDomain] = cachedDNSRecord{
+					negative:  true,
+					expiresAt: now.Add(negTTL),
+				}
+				r.mu.Unlock()
+			}
 			return zero, netip.Addr{}, err
 		}
 
@@ -344,6 +385,7 @@ func (r *MeshResolver) ResolveName(ctx context.Context, fqdn string) (types.ADNL
 			expiresAt: now.Add(r.cacheTTL),
 		}
 		r.mu.Lock()
+		r.evictTONCacheLocked(now)
 		r.tonByNm[targetDomain] = entry
 		r.tonByIP[ip] = entry
 		r.mu.Unlock()
@@ -352,6 +394,49 @@ func (r *MeshResolver) ResolveName(ctx context.Context, fqdn string) (types.ADNL
 	}
 
 	return zero, netip.Addr{}, fmt.Errorf("%w: %s", ErrNotFound, norm)
+}
+
+func (r *MeshResolver) evictTONCacheLocked(now time.Time) {
+	if len(r.tonByNm) >= r.maxCacheEntries {
+		for k, v := range r.tonByNm {
+			if !now.Before(v.expiresAt) {
+				delete(r.tonByNm, k)
+			}
+		}
+		for len(r.tonByNm) >= r.maxCacheEntries {
+			var oldestKey string
+			var oldestExp time.Time
+			first := true
+			for k, v := range r.tonByNm {
+				if first || v.expiresAt.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = v.expiresAt
+					first = false
+				}
+			}
+			delete(r.tonByNm, oldestKey)
+		}
+	}
+	if len(r.tonByIP) >= r.maxCacheEntries {
+		for k, v := range r.tonByIP {
+			if !now.Before(v.expiresAt) {
+				delete(r.tonByIP, k)
+			}
+		}
+		for len(r.tonByIP) >= r.maxCacheEntries {
+			var oldestIP netip.Addr
+			var oldestExp time.Time
+			first := true
+			for k, v := range r.tonByIP {
+				if first || v.expiresAt.Before(oldestExp) {
+					oldestIP = k
+					oldestExp = v.expiresAt
+					first = false
+				}
+			}
+			delete(r.tonByIP, oldestIP)
+		}
+	}
 }
 
 func (r *MeshResolver) ResolveIP(ctx context.Context, ip netip.Addr) (types.ADNLID, string, error) {

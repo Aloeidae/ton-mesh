@@ -30,8 +30,9 @@ const (
 	GetterGetMeshInfo      = "get_mesh_info"
 	GetterGetPeer          = "get_peer"
 	GetterIsAuthorized     = "is_authorized"
-	GetterGetNFTData       = "get_nft_data"
-	GetterGetPublicKey     = "get_public_key"
+	GetterGetNFTData           = "get_nft_data"
+	GetterGetNFTAddressByIndex = "get_nft_address_by_index"
+	GetterGetPublicKey         = "get_public_key"
 	BlindedIDDomain        = "ton-mesh:acl:v1"
 
 	maxAuxCacheEntries = 4096
@@ -89,13 +90,15 @@ var (
 	ErrInvalidTONAddress      = errors.New("invalid TON address")
 	ErrMissingTONClient       = errors.New("missing TON getter client")
 	ErrMalformedTVMResult     = errors.New("malformed TVM getter result")
-	ErrNFTNotInitialized      = errors.New("TEP-62 NFT item is not initialized")
-	ErrNFTCollectionMismatch  = errors.New("TEP-62 NFT collection mismatch")
-	ErrNFTOwnerMismatch       = errors.New("TEP-62 NFT owner mismatch")
+	ErrNFTNotInitialized       = errors.New("TEP-62 NFT item is not initialized")
+	ErrNFTCollectionMismatch   = errors.New("TEP-62 NFT collection mismatch")
+	ErrNFTAddressMismatch      = errors.New("TEP-62 NFT item address does not match collection index")
+	ErrNFTOwnerMismatch        = errors.New("TEP-62 NFT owner mismatch")
 	ErrNFTMissingBinding       = errors.New("peer missing TEP-62 NFT item mapping")
 	ErrNFTMissingCollection    = errors.New("NFT-gated mesh missing nft_collection address")
 	ErrWalletPublicKeyMismatch = errors.New("on-chain wallet get_public_key mismatch")
 	ErrDeviceCertInvalid       = errors.New("invalid device certificate")
+	ErrACLClosed               = errors.New("TON contract ACL is closed")
 )
 
 type MeshInfo struct {
@@ -175,6 +178,7 @@ type TONContractACL struct {
 	closeFn       func()
 
 	mu                sync.RWMutex
+	closed            bool
 	cache             map[types.ADNLID]aclCacheEntry
 	certCache         map[certCacheKey]aclCacheEntry
 	walletPubKeyCache map[string]walletPubKeyCacheEntry
@@ -306,14 +310,34 @@ func (a *TONContractACL) Close() {
 		return
 	}
 	a.mu.Lock()
+	if a.closed {
+		a.mu.Unlock()
+		return
+	}
+	a.closed = true
 	if len(a.blindSalt) > 0 {
 		clear(a.blindSalt)
 		a.blindSalt = nil
 	}
+	clear(a.cache)
+	clear(a.certCache)
+	clear(a.walletPubKeyCache)
+	clear(a.nftCache)
+	a.meshInfoCache = nil
 	a.mu.Unlock()
 	if a.closeFn != nil {
 		a.closeFn()
 	}
+}
+
+func (a *TONContractACL) isClosed() bool {
+	if a == nil {
+		return true
+	}
+	a.mu.RLock()
+	closed := a.closed
+	a.mu.RUnlock()
+	return closed
 }
 
 func (a *TONContractACL) Blinded() bool {
@@ -360,6 +384,9 @@ func (a *TONContractACL) SetPeerNFT(id types.ADNLID, binding PeerNFTBinding) err
 }
 
 func (a *TONContractACL) GetMeshInfo(ctx context.Context) (*MeshInfo, error) {
+	if a.isClosed() {
+		return nil, ErrACLClosed
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -377,6 +404,9 @@ func (a *TONContractACL) GetMeshInfo(ctx context.Context) (*MeshInfo, error) {
 // VerifyNFTOwnership calls TEP-62 get_nft_data on nftItemAddr and checks initialization,
 // collection binding, and optional expected owner.
 func (a *TONContractACL) VerifyNFTOwnership(ctx context.Context, nftItemAddr, expectedCollectionAddr, expectedOwnerAddr string) (*NFTItemData, error) {
+	if a.isClosed() {
+		return nil, ErrACLClosed
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -405,6 +435,9 @@ func (a *TONContractACL) VerifyNFTOwnership(ctx context.Context, nftItemAddr, ex
 
 // VerifyWalletPublicKey calls standard TON wallet get_public_key and compares it against expectedPubKey.
 func (a *TONContractACL) VerifyWalletPublicKey(ctx context.Context, walletAddr string, expectedPubKey ed25519.PublicKey) error {
+	if a.isClosed() {
+		return ErrACLClosed
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -438,6 +471,13 @@ func (a *TONContractACL) AuthorizeWithCert(ctx context.Context, id types.ADNLID,
 	}
 
 	now := a.now()
+	if a.isClosed() {
+		return &types.ACLDecision{
+			Allowed:   false,
+			Reason:    ErrACLClosed.Error(),
+			CheckedAt: now,
+		}, ErrACLClosed
+	}
 	if err := ctx.Err(); err != nil {
 		return &types.ACLDecision{
 			Allowed:   false,
@@ -484,6 +524,13 @@ func (a *TONContractACL) AuthorizeWithCert(ctx context.Context, id types.ADNLID,
 // IsAuthorized fails closed (Allowed=false) on any RPC or TVM error.
 func (a *TONContractACL) IsAuthorized(ctx context.Context, id types.ADNLID) (*types.ACLDecision, error) {
 	now := a.now()
+	if a.isClosed() {
+		return &types.ACLDecision{
+			Allowed:   false,
+			Reason:    ErrACLClosed.Error(),
+			CheckedAt: now,
+		}, ErrACLClosed
+	}
 	if err := ctx.Err(); err != nil {
 		return &types.ACLDecision{
 			Allowed:   false,
@@ -516,6 +563,9 @@ func (a *TONContractACL) IsAuthorized(ctx context.Context, id types.ADNLID) (*ty
 }
 
 func (a *TONContractACL) GetPeerOnChain(ctx context.Context, id types.ADNLID) (*types.PeerInfo, bool, error) {
+	if a.isClosed() {
+		return nil, false, ErrACLClosed
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
@@ -527,6 +577,9 @@ func (a *TONContractACL) GetPeerOnChain(ctx context.Context, id types.ADNLID) (*
 }
 
 func (a *TONContractACL) CheckAuthorizedOnChain(ctx context.Context, id types.ADNLID, now time.Time) (bool, error) {
+	if a.isClosed() {
+		return false, ErrACLClosed
+	}
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
@@ -541,6 +594,9 @@ func (a *TONContractACL) CheckAuthorizedOnChain(ctx context.Context, id types.AD
 }
 
 func (a *TONContractACL) ListPeers(ctx context.Context) ([]*types.PeerInfo, error) {
+	if a.isClosed() {
+		return nil, ErrACLClosed
+	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -584,6 +640,9 @@ func (a *TONContractACL) InvalidateAll() {
 }
 
 func (a *TONContractACL) Sync(ctx context.Context) error {
+	if a.isClosed() {
+		return ErrACLClosed
+	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -614,6 +673,7 @@ func (a *TONContractACL) Sync(ctx context.Context) error {
 
 	block, err := a.client.CurrentMasterchainInfo(ctx)
 	if err != nil {
+		a.InvalidateAll()
 		return fmt.Errorf("sync masterchain info: %w", err)
 	}
 
@@ -1057,8 +1117,14 @@ func (a *TONContractACL) verifyNFTOwnershipAtBlockCached(
 	if err != nil {
 		return nil, err
 	}
+	if _, err := checkNFTItemData(data, expectedCollection, expectedOwner); err != nil {
+		return data, err
+	}
+	if err := a.verifyNFTCollectionBindingAtBlock(ctx, block, itemAddr, expectedCollection, data.Index); err != nil {
+		return data, err
+	}
 	a.putCachedNFTData(rawItem, data, now)
-	return checkNFTItemData(data, expectedCollection, expectedOwner)
+	return data, nil
 }
 
 func checkNFTItemData(data *NFTItemData, expectedCollection, expectedOwner *address.Address) (*NFTItemData, error) {
@@ -1075,6 +1141,33 @@ func checkNFTItemData(data *NFTItemData, expectedCollection, expectedOwner *addr
 		return data, ErrNFTOwnerMismatch
 	}
 	return data, nil
+}
+
+func (a *TONContractACL) verifyNFTCollectionBindingAtBlock(
+	ctx context.Context,
+	block *ton.BlockIDExt,
+	itemAddr *address.Address,
+	expectedCollection *address.Address,
+	index *big.Int,
+) error {
+	if index == nil || index.Sign() < 0 || index.BitLen() > 256 {
+		return fmt.Errorf("%w: invalid NFT index", ErrMalformedTVMResult)
+	}
+	res, err := a.client.RunGetMethod(ctx, block, expectedCollection, GetterGetNFTAddressByIndex, new(big.Int).Set(index))
+	if err != nil {
+		return fmt.Errorf("run %s on %s: %w", GetterGetNFTAddressByIndex, expectedCollection.String(), err)
+	}
+	if res == nil {
+		return fmt.Errorf("%w: nil execution result for %s", ErrMalformedTVMResult, GetterGetNFTAddressByIndex)
+	}
+	canonicalItem, err := parseStackAddress(res, 0)
+	if err != nil {
+		return fmt.Errorf("%w: %s[0] (address): %v", ErrMalformedTVMResult, GetterGetNFTAddressByIndex, err)
+	}
+	if canonicalItem == nil || canonicalItem.IsAddrNone() || !canonicalItem.Equals(itemAddr) {
+		return ErrNFTAddressMismatch
+	}
+	return nil
 }
 
 func (a *TONContractACL) verifyNFTOwnershipAtBlock(
@@ -1095,7 +1188,13 @@ func (a *TONContractACL) verifyNFTOwnershipAtBlock(
 	if err != nil {
 		return nil, err
 	}
-	return checkNFTItemData(data, expectedCollection, expectedOwner)
+	if _, err := checkNFTItemData(data, expectedCollection, expectedOwner); err != nil {
+		return data, err
+	}
+	if err := a.verifyNFTCollectionBindingAtBlock(ctx, block, itemAddr, expectedCollection, data.Index); err != nil {
+		return data, err
+	}
+	return data, nil
 }
 
 func (a *TONContractACL) lookupPeerNFT(id types.ADNLID) (parsedNFTBinding, bool) {
@@ -1140,6 +1239,7 @@ func cloneMeshInfo(in *MeshInfo) *MeshInfo {
 func isNFTVerificationDenial(err error) bool {
 	return errors.Is(err, ErrNFTNotInitialized) ||
 		errors.Is(err, ErrNFTCollectionMismatch) ||
+		errors.Is(err, ErrNFTAddressMismatch) ||
 		errors.Is(err, ErrNFTOwnerMismatch) ||
 		errors.Is(err, ErrNFTMissingBinding) ||
 		errors.Is(err, ErrNFTMissingCollection)

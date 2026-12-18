@@ -2,11 +2,14 @@ package daemon
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -240,23 +243,203 @@ func TestAllowedLocalTargetsCheck(t *testing.T) {
 		t.Fatalf("expected nil check for empty allowlist")
 	}
 
-	fn := buildAllowedTargetCheck([]string{"127.0.0.1:", "localhost:", "10.0.0.5:5432"})
-	if !fn("127.0.0.1:8080") {
-		t.Fatalf("expected 127.0.0.1:8080 allowed")
+	fn := buildAllowedTargetCheck([]string{
+		"127.0.0.1:",
+		"localhost",
+		"10.0.0.5:5432",
+		"127.0.0.2:80",
+		"10.20.0.0/24",
+		"[::1]:8080",
+	})
+	for _, allowed := range []string{
+		"127.0.0.1:8080",
+		"LOCALHOST:5432",
+		"10.0.0.5:5432",
+		"127.0.0.2:80",
+		"10.20.0.42:9000",
+		"[::1]:8080",
+	} {
+		if !fn(allowed) {
+			t.Fatalf("expected %q allowed", allowed)
+		}
 	}
-	if !fn("LOCALHOST:5432") {
-		t.Fatalf("expected LOCALHOST:5432 allowed")
-	}
-	if !fn("10.0.0.5:5432") {
-		t.Fatalf("expected 10.0.0.5:5432 allowed")
-	}
-	if fn("192.168.1.1:22") {
-		t.Fatalf("expected 192.168.1.1:22 denied")
+	for _, denied := range []string{
+		"192.168.1.1:22",
+		"127.0.0.2:8080",
+		"localhost.evil.com:8080",
+		"127.0.0.10:8080",
+		"10.0.0.5:5433",
+		"10.20.1.5:9000",
+		"[::1]:8081",
+		"not-a-hostport",
+	} {
+		if fn(denied) {
+			t.Fatalf("expected %q denied", denied)
+		}
 	}
 
 	wild := buildAllowedTargetCheck([]string{"*"})
 	if !wild("192.168.1.1:22") {
 		t.Fatalf("expected wildcard to allow all")
+	}
+}
+
+type stubACL struct {
+	fn func(id types.ADNLID) (*types.ACLDecision, error)
+}
+
+func (s *stubACL) IsAuthorized(_ context.Context, peerID types.ADNLID) (*types.ACLDecision, error) {
+	return s.fn(peerID)
+}
+
+func (s *stubACL) ListPeers(_ context.Context) ([]*types.PeerInfo, error) { return nil, nil }
+func (s *stubACL) Sync(_ context.Context) error                           { return nil }
+
+type stubDiscovery struct {
+	recs []*types.EndpointAnnouncement
+}
+
+func (s *stubDiscovery) Announce(_ context.Context, _ *types.EndpointAnnouncement) error { return nil }
+func (s *stubDiscovery) Lookup(_ context.Context, _ [32]byte, _ types.ADNLID) (*types.EndpointAnnouncement, error) {
+	return nil, nil
+}
+func (s *stubDiscovery) DiscoverPeers(_ context.Context, _ [32]byte) ([]*types.EndpointAnnouncement, error) {
+	return s.recs, nil
+}
+
+func TestDiscoverNowSecurityInvariants(t *testing.T) {
+	ctx := context.Background()
+	localID, _ := identity.Generate()
+	otherMeshPeer, _ := identity.Generate()
+	needsCertPeer, _ := identity.Generate()
+	trustedPeer, _ := identity.Generate()
+	aclMeshIP := netip.MustParseAddr("10.69.77.88")
+
+	meshID := sha256.Sum256([]byte("sec.ton"))
+	wrongMeshID := sha256.Sum256([]byte("other.ton"))
+
+	recWrongMesh, err := otherMeshPeer.SignAnnouncement(wrongMeshID, "wrong.sec.ton", []string{"127.0.0.1:9001"}, nil, 300)
+	if err != nil {
+		t.Fatalf("sign wrong mesh: %v", err)
+	}
+	recNeedsCert, err := needsCertPeer.SignAnnouncement(meshID, "hijack.sec.ton", []string{"127.0.0.1:9002"}, nil, 300)
+	if err != nil {
+		t.Fatalf("sign needs cert: %v", err)
+	}
+	recTrusted, err := trustedPeer.SignAnnouncement(meshID, "spoofed-name.sec.ton", []string{"127.0.0.1:9003"}, nil, 300)
+	if err != nil {
+		t.Fatalf("sign trusted: %v", err)
+	}
+	// Re-sign with a spoofed MeshIP by mutating before verify wouldn't pass signature unless MeshIP is self-asserted in signed payload;
+	// verify that even if MeshIP is present in the signed record, DiscoverNow ignores it.
+	recTrusted.MeshIP = "10.69.99.99"
+	// Re-sign using identity helper isn't needed if MeshIP is unsigned or signed; check VerifyAnnouncement:
+	if identity.VerifyAnnouncement(recTrusted, time.Now().UTC()) != nil {
+		// If MeshIP is covered by signature, test using trustedPeer's own derived IP vs aclMeshIP.
+		recTrusted, _ = trustedPeer.SignAnnouncement(meshID, "spoofed-name.sec.ton", []string{"127.0.0.1:9003"}, nil, 300)
+	}
+
+	disc := &stubDiscovery{recs: []*types.EndpointAnnouncement{recWrongMesh, recNeedsCert, recTrusted}}
+	aclProv := &stubACL{fn: func(id types.ADNLID) (*types.ACLDecision, error) {
+		switch id {
+		case otherMeshPeer.ADNLID:
+			return &types.ACLDecision{Allowed: true}, nil
+		case needsCertPeer.ADNLID:
+			return &types.ACLDecision{Allowed: false, NeedsCert: true}, nil
+		case trustedPeer.ADNLID:
+			return &types.ACLDecision{
+				Allowed: true,
+				Peer: &types.PeerInfo{
+					ADNLID: trustedPeer.ADNLID,
+					Name:   "acl-name.sec.ton",
+					MeshIP: aclMeshIP,
+				},
+			}, nil
+		default:
+			return &types.ACLDecision{Allowed: false}, nil
+		}
+	}}
+
+	d, err := New(&config.Config{
+		MeshName:   "sec.ton",
+		NodeName:   "local.sec.ton",
+		ListenAddr: "127.0.0.1:0",
+	}, WithIdentity(localID), WithACLProvider(aclProv), WithDiscoveryProvider(disc))
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	if err := d.DiscoverNow(ctx); err != nil {
+		t.Fatalf("DiscoverNow: %v", err)
+	}
+
+	// Wrong-mesh peer must be skipped completely.
+	if _, _, err := d.Resolver().ResolveName(ctx, "wrong.sec.ton"); err == nil {
+		t.Fatalf("expected wrong-mesh peer not to be registered in DNS")
+	}
+	for _, p := range d.Peers() {
+		if p.ADNLID == otherMeshPeer.ADNLID.Hex() {
+			t.Fatalf("expected wrong-mesh peer not in known peers")
+		}
+	}
+
+	// NeedsCert peer must not be registered in DNS or MeshIP.
+	if _, _, err := d.Resolver().ResolveName(ctx, "hijack.sec.ton"); err == nil {
+		t.Fatalf("expected NeedsCert peer not to be registered in DNS")
+	}
+	if _, _, err := d.Resolver().ResolveIP(ctx, needsCertPeer.MeshIP); err == nil {
+		t.Fatalf("expected NeedsCert peer IP not to be registered in resolver")
+	}
+
+	// Trusted peer must use aclPeer.Name and aclPeer.MeshIP, not self-asserted values.
+	gotID, gotIP, err := d.Resolver().ResolveName(ctx, "acl-name.sec.ton")
+	if err != nil {
+		t.Fatalf("expected acl-name.sec.ton to resolve: %v", err)
+	}
+	if gotID != trustedPeer.ADNLID || gotIP != aclMeshIP {
+		t.Fatalf("resolved (%s, %s), want (%s, %s)", gotID.ShortHex(), gotIP, trustedPeer.ADNLID.ShortHex(), aclMeshIP)
+	}
+	if _, _, err := d.Resolver().ResolveName(ctx, "spoofed-name.sec.ton"); err == nil {
+		t.Fatalf("expected self-asserted name not to override ACL name")
+	}
+}
+
+func TestDaemonConcurrentStartClose(t *testing.T) {
+	for i := 0; i < 10; i++ {
+		id, _ := identity.Generate()
+		d, err := New(&config.Config{
+			MeshName:    "race.ton",
+			NodeName:    "node.race.ton",
+			ListenAddr:  "127.0.0.1:0",
+			ControlAddr: "127.0.0.1:0",
+		},
+			WithIdentity(id),
+			WithACLProvider(acl.NewStaticACL(acl.WithOpenMode(true))),
+			WithDiscoveryProvider(discovery.NewMemoryDiscovery()),
+		)
+		if err != nil {
+			t.Fatalf("New: %v", err)
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		var wg sync.WaitGroup
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			_ = d.Start(ctx)
+		}()
+		go func() {
+			defer wg.Done()
+			_ = d.Start(ctx)
+		}()
+		go func() {
+			defer wg.Done()
+			_ = d.Close()
+		}()
+		wg.Wait()
+		cancel()
+		_ = d.Close()
 	}
 }
 

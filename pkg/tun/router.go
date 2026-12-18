@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/netip"
+	"os"
 	"sync"
 	"sync/atomic"
 
@@ -96,16 +98,15 @@ func (r *Router) Start(ctx context.Context) error {
 	r.ctx = runCtx
 	r.cancel = cancel
 	r.started = true
+	r.wg.Add(2)
 	r.mu.Unlock()
 
-	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
 		<-runCtx.Done()
-		_ = r.Close()
+		_ = r.closeInternal(false)
 	}()
 
-	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
 		r.outboundLoop(runCtx)
@@ -124,7 +125,11 @@ func (r *Router) outboundLoop(ctx context.Context) {
 	for {
 		n, err := r.dev.ReadPacket(buf)
 		if err != nil {
-			return
+			if ctx.Err() != nil || errors.Is(err, io.EOF) || errors.Is(err, os.ErrClosed) || errors.Is(err, ErrDeviceClosed) {
+				return
+			}
+			r.packetsDropped.Add(1)
+			continue
 		}
 		if ctx.Err() != nil {
 			return
@@ -200,9 +205,16 @@ func (r *Router) Stats() RouterStats {
 }
 
 func (r *Router) Close() error {
+	return r.closeInternal(true)
+}
+
+func (r *Router) closeInternal(wait bool) error {
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
+		if wait {
+			r.wg.Wait()
+		}
 		return nil
 	}
 	r.closed = true
@@ -215,6 +227,9 @@ func (r *Router) Close() error {
 	var err error
 	if r.dev != nil {
 		err = r.dev.Close()
+	}
+	if wait {
+		r.wg.Wait()
 	}
 	return err
 }

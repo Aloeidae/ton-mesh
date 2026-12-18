@@ -272,3 +272,59 @@ func TestSignAndVerifyAnnouncement(t *testing.T) {
 		t.Fatalf("VerifyAnnouncement(liveRec): %v", err)
 	}
 }
+
+func TestVerifyAnnouncementMeshIPBindingAndBounds(t *testing.T) {
+	id, err := Generate()
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	meshID := sha256.Sum256([]byte("bounds-mesh"))
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+
+	// Spoofed MeshIP that does not match DeriveMeshIP(ADNLID) must fail even if properly signed.
+	rec, err := id.SignAnnouncementAt(meshID, "node-1", []string{"127.0.0.1:9000"}, nil, now, DefaultAnnouncementTTL)
+	if err != nil {
+		t.Fatalf("SignAnnouncementAt: %v", err)
+	}
+	rec.MeshIP = "10.69.0.1"
+	payload, _ := rec.CanonicalSignBytes()
+	rec.Signature = ed25519.Sign(id.PrivateKey, payload)
+	if err := VerifyAnnouncement(rec, now); !errors.Is(err, ErrMeshIPMismatch) {
+		t.Fatalf("expected ErrMeshIPMismatch for spoofed MeshIP, got %v", err)
+	}
+
+	// TTL above MaxAnnouncementTTL must be rejected.
+	highTTL, err := id.SignAnnouncementAt(meshID, "node-1", []string{"127.0.0.1:9000"}, nil, now, MaxAnnouncementTTL+1)
+	if err != nil {
+		t.Fatalf("SignAnnouncementAt(highTTL): %v", err)
+	}
+	if err := VerifyAnnouncement(highTTL, now); !errors.Is(err, ErrInvalidAnnouncement) {
+		t.Fatalf("expected ErrInvalidAnnouncement for TTL > max, got %v", err)
+	}
+
+	// Too many endpoints must be rejected.
+	tooManyEPs := make([]string, MaxAnnouncementEndpoints+1)
+	for i := range tooManyEPs {
+		tooManyEPs[i] = "127.0.0.1:9000"
+	}
+	epRec, err := id.SignAnnouncementAt(meshID, "node-1", tooManyEPs, nil, now, DefaultAnnouncementTTL)
+	if err != nil {
+		t.Fatalf("SignAnnouncementAt(tooManyEPs): %v", err)
+	}
+	if err := VerifyAnnouncement(epRec, now); !errors.Is(err, ErrInvalidAnnouncement) {
+		t.Fatalf("expected ErrInvalidAnnouncement for >16 endpoints, got %v", err)
+	}
+
+	// Too many relays must be rejected.
+	tooManyRelays := make([]string, MaxAnnouncementRelays+1)
+	for i := range tooManyRelays {
+		tooManyRelays[i] = "127.0.0.1:4433"
+	}
+	relayRec, err := id.SignAnnouncementAt(meshID, "node-1", nil, tooManyRelays, now, DefaultAnnouncementTTL)
+	if err != nil {
+		t.Fatalf("SignAnnouncementAt(tooManyRelays): %v", err)
+	}
+	if err := VerifyAnnouncement(relayRec, now); !errors.Is(err, ErrInvalidAnnouncement) {
+		t.Fatalf("expected ErrInvalidAnnouncement for >8 relays, got %v", err)
+	}
+}

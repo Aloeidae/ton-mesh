@@ -28,16 +28,22 @@ type Client struct {
 	ctrlConn     net.Conn
 	onDisconnect func()
 	closed       bool
+	lastRegTS    int64
+	ctx          context.Context
+	cancel       context.CancelFunc
 	done         chan struct{}
 	incomingCh   chan incomingSession
 	wg           sync.WaitGroup
 }
 
 func NewClient(relayAddr string, priv ed25519.PrivateKey, localID types.ADNLID) *Client {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Client{
 		relayAddr:  relayAddr,
 		priv:       priv,
 		localID:    localID,
+		ctx:        ctx,
+		cancel:     cancel,
 		done:       make(chan struct{}),
 		incomingCh: make(chan incomingSession, 64),
 	}
@@ -78,7 +84,13 @@ func (c *Client) Register(ctx context.Context) error {
 	}
 
 	pub := c.priv.Public().(ed25519.PublicKey)
+	c.mu.Lock()
 	ts := time.Now().Unix()
+	if ts <= c.lastRegTS {
+		ts = c.lastRegTS + 1
+	}
+	c.lastRegTS = ts
+	c.mu.Unlock()
 	payload := registerSignPayload(c.localID, pub, ts)
 	sig := ed25519.Sign(c.priv, payload)
 
@@ -187,10 +199,14 @@ func (c *Client) controlLoop(conn net.Conn) {
 
 func (c *Client) acceptDataSession(sourceID types.ADNLID, sessionID uint64) {
 	dialer := net.Dialer{Timeout: defaultHandshakeTimeout}
-	dataConn, err := dialer.Dial("tcp", c.relayAddr)
+	dataConn, err := dialer.DialContext(c.ctx, "tcp", c.relayAddr)
 	if err != nil {
 		return
 	}
+
+	stopCancel := context.AfterFunc(c.ctx, func() {
+		_ = dataConn.SetDeadline(time.Now())
+	})
 
 	var frame [1 + 8]byte
 	frame[0] = MsgAccept
@@ -198,19 +214,23 @@ func (c *Client) acceptDataSession(sourceID types.ADNLID, sessionID uint64) {
 
 	_ = dataConn.SetDeadline(time.Now().Add(defaultHandshakeTimeout))
 	if _, err := dataConn.Write(frame[:]); err != nil {
+		stopCancel()
 		_ = dataConn.Close()
 		return
 	}
 
 	var resp [1]byte
 	if _, err := io.ReadFull(dataConn, resp[:]); err != nil {
+		stopCancel()
 		_ = dataConn.Close()
 		return
 	}
 	if resp[0] != MsgBridged {
+		stopCancel()
 		_ = dataConn.Close()
 		return
 	}
+	stopCancel()
 	_ = dataConn.SetDeadline(time.Time{})
 
 	select {
@@ -221,6 +241,10 @@ func (c *Client) acceptDataSession(sourceID types.ADNLID, sessionID uint64) {
 }
 
 func (c *Client) DialPeer(ctx context.Context, targetID types.ADNLID) (net.Conn, error) {
+	if len(c.priv) != ed25519.PrivateKeySize {
+		return nil, errors.New("relay: invalid ed25519 private key")
+	}
+
 	c.mu.Lock()
 	closed := c.closed
 	c.mu.Unlock()
@@ -234,11 +258,18 @@ func (c *Client) DialPeer(ctx context.Context, targetID types.ADNLID) (net.Conn,
 		return nil, fmt.Errorf("relay: dial %s: %w", c.relayAddr, err)
 	}
 
-	// [1B MsgConnect][32B target_adnl_id][32B source_adnl_id] = 65 bytes
-	var frame [1 + 32 + 32]byte
+	pub := c.priv.Public().(ed25519.PublicKey)
+	ts := time.Now().Unix()
+	sig := ed25519.Sign(c.priv, connectSignPayload(targetID, c.localID, pub, ts))
+
+	// [1B MsgConnect][32B target_adnl_id][32B source_adnl_id][32B pub][8B timestamp][64B sig] = 169 bytes
+	var frame [1 + 32 + 32 + 32 + 8 + 64]byte
 	frame[0] = MsgConnect
 	copy(frame[1:33], targetID[:])
 	copy(frame[33:65], c.localID[:])
+	copy(frame[65:97], pub)
+	binary.BigEndian.PutUint64(frame[97:105], uint64(ts))
+	copy(frame[105:169], sig)
 
 	stopCancel := context.AfterFunc(ctx, func() {
 		_ = conn.SetDeadline(time.Now())
@@ -304,17 +335,20 @@ func (c *Client) Close() error {
 	close(c.done)
 	c.mu.Unlock()
 
+	c.cancel()
+
 	var err error
 	if ctrl != nil {
 		err = ctrl.Close()
 	}
+
+	c.wg.Wait()
 
 	for {
 		select {
 		case inc := <-c.incomingCh:
 			_ = inc.conn.Close()
 		default:
-			c.wg.Wait()
 			return err
 		}
 	}

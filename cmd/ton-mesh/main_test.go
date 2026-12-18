@@ -549,3 +549,17 @@ func TestCLICertSignAndLogin(t *testing.T) {
 		t.Fatalf("saved login cert invalid: %v", err)
 	}
 }
+
+func TestReorderFlagsBeforePositionalConsumesDashValues(t *testing.T) {
+	args := []string{"beta.cli.ton", "--token", "-secret-val", "--count", "-1", "--json"}
+	got := reorderFlagsBeforePositional(args, map[string]bool{"json": true})
+	want := []string{"--token", "-secret-val", "--count", "-1", "--json", "beta.cli.ton"}
+	if len(got) != len(want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("got[%d] = %q, want %q (full=%v)", i, got[i], want[i], got)
+		}
+	}
+}

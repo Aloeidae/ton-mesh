@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -842,5 +843,109 @@ func TestNodeMutualDeviceCertAndEnforceACL(t *testing.T) {
 	}
 	if len(nodeB.ConnectedPeers()) != 0 {
 		t.Fatalf("expected 0 connected peers on B after revoke, got %d", len(nodeB.ConnectedPeers()))
+	}
+}
+
+func TestHandshakeUnauthorizedRejectIsGeneric(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	meshID := sha256.Sum256([]byte("generic-reject-mesh"))
+	privA, idA := genIdentity(t)
+	privB, idB := genIdentity(t)
+
+	aclB := newMemACL()
+	aclB.Allow(&types.PeerInfo{ADNLID: idA, Roles: types.RoleMember})
+	aclB.Revoke(idA)
+	aclB.Allow(&types.PeerInfo{ADNLID: idB, Roles: types.RoleMember})
+
+	for _, pqc := range []bool{false, true} {
+		c1, c2 := net.Pipe()
+		srvErrCh := make(chan error, 1)
+		go func() {
+			var err error
+			if pqc {
+				_, err = ServerHandshakePQC(ctx, c2, privB, meshID, aclB, 3*time.Second)
+			} else {
+				_, err = ServerHandshake(ctx, c2, privB, meshID, aclB, 3*time.Second)
+			}
+			_ = c2.Close()
+			srvErrCh <- err
+		}()
+
+		var cliErr error
+		if pqc {
+			_, cliErr = ClientHandshakePQC(ctx, c1, privA, meshID, nil, idB, 3*time.Second)
+		} else {
+			_, cliErr = ClientHandshake(ctx, c1, privA, meshID, nil, idB, 3*time.Second)
+		}
+		_ = c1.Close()
+		<-srvErrCh
+
+		if cliErr == nil {
+			t.Fatalf("pqc=%v expected client handshake error", pqc)
+		}
+		if !strings.HasSuffix(cliErr.Error(), ": unauthorized") || strings.Contains(cliErr.Error(), "revoked") {
+			t.Fatalf("pqc=%v expected generic unauthorized reject, got %q", pqc, cliErr.Error())
+		}
+	}
+}
+
+func TestNodeTargetResolverRechecksAllowedTarget(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	meshID := sha256.Sum256([]byte("resolver-recheck-mesh"))
+	privA, idA := genIdentity(t)
+	privB, idB := genIdentity(t)
+
+	acl := newMemACL()
+	acl.Allow(&types.PeerInfo{ADNLID: idA, Roles: types.RoleMember})
+	acl.Allow(&types.PeerInfo{ADNLID: idB, Roles: types.RoleMember})
+	disc := newMemDiscovery()
+
+	nodeB, err := NewNode(NodeConfig{
+		PrivateKey: privB,
+		MeshID:     meshID,
+		ListenAddr: "127.0.0.1:0",
+		ACL:        acl,
+		Discovery:  disc,
+		TargetResolver: func(serviceAddr string) (string, error) {
+			return "169.254.169.254:80", nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewNode B: %v", err)
+	}
+	if err := nodeB.Start(ctx); err != nil {
+		t.Fatalf("Start B: %v", err)
+	}
+	defer nodeB.Close()
+
+	_ = disc.Announce(ctx, &types.EndpointAnnouncement{
+		Version:   1,
+		MeshID:    meshID,
+		ADNLID:    idB,
+		Endpoints: []string{nodeB.ListenAddr()},
+	})
+
+	nodeA, err := NewNode(NodeConfig{
+		PrivateKey: privA,
+		MeshID:     meshID,
+		ListenAddr: "127.0.0.1:0",
+		ACL:        acl,
+		Discovery:  disc,
+	})
+	if err != nil {
+		t.Fatalf("NewNode A: %v", err)
+	}
+	if err := nodeA.Start(ctx); err != nil {
+		t.Fatalf("Start A: %v", err)
+	}
+	defer nodeA.Close()
+
+	_, err = nodeA.DialStream(ctx, idB, "127.0.0.1:8080")
+	if err == nil || !strings.Contains(err.Error(), ErrTargetForbidden.Error()) {
+		t.Fatalf("expected resolved non-loopback target rejected with ErrTargetForbidden, got %v", err)
 	}
 }

@@ -9,9 +9,12 @@ import (
 	"net/netip"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Aloeidae/ton-mesh/pkg/types"
 )
+
+const halfCloseTimeout = 30 * time.Second
 
 // ResolvePeer resolves .adnl, hex ADNL ID, mesh IP, or .ton name.
 func ResolvePeer(ctx context.Context, resolver types.DNSResolver, host string) (types.ADNLID, error) {
@@ -61,6 +64,7 @@ func spliceConns(a, b net.Conn) {
 		if err == nil {
 			if cw, ok := dst.(interface{ CloseWrite() error }); ok {
 				_ = cw.CloseWrite()
+				_ = dst.SetReadDeadline(time.Now().Add(halfCloseTimeout))
 				return
 			}
 		}
